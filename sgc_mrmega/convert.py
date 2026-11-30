@@ -31,12 +31,13 @@ def _finite(text: str) -> float | None:
 
 
 def _or_values(beta: float, se: float) -> list[str] | None:
-    """OR and its 95% bounds as repr strings, or None when any of them overflows."""
+    """OR and its 95% bounds as repr strings, or None when any of them overflows or underflows to 0."""
     try:
         values = [math.exp(beta), math.exp(beta - _Z95 * se), math.exp(beta + _Z95 * se)]
     except OverflowError:
         return None
-    if not all(math.isfinite(v) for v in values):
+    # exp underflows to 0.0 without raising, and MR-MEGA takes log(OR) (-inf for 0)
+    if not all(math.isfinite(v) and v > 0 for v in values):
         return None
     return [repr(v) for v in values]
 

@@ -105,6 +105,13 @@ def test_or_non_finite_bound_dropped(tmp_path):
     assert stats["dropped"]["or_overflow"] == 1 and stats["rows_out"] == 0
 
 
+def test_or_underflow_to_zero_dropped(tmp_path):
+    # exp(-884) underflows to 0.0 without raising (log(0) is -inf in MR-MEGA); the upper bound stays finite
+    stats, dst = _convert(tmp_path, [{**GOOD, "Beta": "-100", "SE": "400"}], mode="or")
+    assert stats["dropped"]["or_overflow"] == 1 and stats["rows_out"] == 0
+    assert _read(dst)[1] == []
+
+
 def test_missing_required_column_raises(tmp_path):
     src = str(tmp_path / "in.tsv.gz")
     dst = str(tmp_path / "out.tsv")
