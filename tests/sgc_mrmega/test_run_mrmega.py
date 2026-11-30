@@ -18,10 +18,11 @@ from sgc_mrmega.run_mrmega import RunFailed, _gzip, _raise_on_sigterm, run
 from sgc_mrmega.summarize import estimate_cost_usd
 from tests.sgc_metal.fixtures import write_munged
 
-# Fake MR-MEGA: FAKE_MRMEGA picks the behaviour (ok, fail, kill, small). Writes mrmega.result (pc=3, 10 markers in
-# 6 cohorts) and mrmega.log with a Lambda line per input and a PCs block for every input.
+# Fake MR-MEGA: FAKE_MRMEGA picks the behaviour (ok, fail, kill, small, sigterm). Reads every input (mrmega.digests
+# records what it saw), writes mrmega.result (pc=3, 10 markers in 6 cohorts) and mrmega.log with a Lambda line per
+# input and a PCs block for every input. "sigterm" sends SIGTERM to its parent, as Batch does to the worker.
 FAKE_MRMEGA = """
-import os, sys
+import hashlib, os, signal, sys, time
 if "--version" in sys.argv:
     print("fake-mrmega 0.2")
     sys.exit(0)
@@ -29,6 +30,9 @@ mode = os.environ.get("FAKE_MRMEGA", "ok")
 args = sys.argv[1:]
 infile, out = args[args.index("-i") + 1], args[args.index("-o") + 1]
 paths = open(infile).read().split()
+with open("mrmega.digests", "w") as f:
+    for path in paths:
+        f.write(f"{path} {hashlib.sha256(open(path, 'rb').read()).hexdigest()}\\n")
 print("Altogether 10 good markers.")
 print("Selected 8 independent variants for EAF correlation calculation", flush=True)
 if mode == "fail":
@@ -36,6 +40,9 @@ if mode == "fail":
     sys.exit(1)
 if mode == "kill":
     os.kill(os.getpid(), 9)
+if mode == "sigterm":
+    os.kill(os.getppid(), signal.SIGTERM)
+    time.sleep(30)
 header = ["MarkerName", "Chromosome", "Position", "EA", "NEA", "EAF", "Nsample", "Ncohort", "Effects"]
 header += [f"{kind}_{i}" for i in range(4) for kind in ("beta", "se")]
 header += [f"{col}_{name}" for name in ("association", "ancestry_het", "residual_het")
@@ -59,15 +66,23 @@ with open(out + ".log", "w") as f:
     f.write("\\n")
 """
 
-# Fake Rscript: copies input= to out=, spelling the P-value_ headers the way R's read.table does.
+# Fake Rscript: copies input= to out=, spelling the P-value_ headers the way R's read.table does. It refuses to run
+# while inputs/ or the local raw checkpoint are still on disk. FAKE_RSCRIPT is fail or sigterm (as for the fake above).
 FAKE_RSCRIPT = """
-import os, sys
+import os, signal, sys, time
 if "--version" in sys.argv:
     print("fake-rscript 4.4")
     sys.exit(0)
-if os.environ.get("FAKE_RSCRIPT") == "fail":
+if os.path.exists("inputs") or os.path.exists("mrmega.result.raw.gz"):
+    print("disk was not freed before fixP")
+    sys.exit(3)
+mode = os.environ.get("FAKE_RSCRIPT")
+if mode == "fail":
     print("R boom")
     sys.exit(1)
+if mode == "sigterm":
+    os.kill(os.getppid(), signal.SIGTERM)
+    time.sleep(30)
 args = dict(a.split("=", 1) for a in sys.argv[1:] if "=" in a)
 with open(args["input"]) as src, open(args["out"], "w") as dst:
     dst.write(src.readline().replace("P-value_", "P.value_"))
@@ -185,8 +200,10 @@ def test_success_writes_final_outputs(tmp_path):
         assert f["file_id"] == f"f{i}" and f["ancestry"] == ("EUR" if i < 3 else "EAS")
         assert (f["rows_in"], f["rows_out"], f["dropped"]["bad_eaf"]) == (4 + i, 3 + i, 1)
         assert f["lambda"] == 1 + i / 100 and f["pcs"] == [i, i + 0.25, i + 0.5, i + 0.75]
-        assert os.path.exists(os.path.join(env.work, names[i]))
+    assert [line.split()[0] for line in Path(env.work, "mrmega.digests").read_text().splitlines()] == names
     assert os.listdir(os.path.join(env.work, "munged")) == []   # each munged file goes once converted
+    assert not os.path.exists(os.path.join(env.work, "inputs"))                  # freed once MR-MEGA exited 0
+    assert not os.path.exists(os.path.join(env.work, "mrmega.result.raw.gz"))    # freed once uploaded
 
     with gzip.open(out / "mrmega.result.gz", "rt") as fh:
         header = fh.readline()
@@ -213,8 +230,8 @@ def test_parallel_conversion_matches_inline(tmp_path):
     assert (inline.out / "mrmega.in").read_text() == (parallel.out / "mrmega.in").read_text()
     assert [f["rows_out"] for f in a["files"]] == [f["rows_out"] for f in b["files"]] == [3, 4, 5, 6, 7, 8]
     assert [f["dropped"] for f in a["files"]] == [f["dropped"] for f in b["files"]]
-    for name in (inline.out / "mrmega.in").read_text().split():
-        assert Path(inline.work, name).read_text() == Path(parallel.work, name).read_text()
+    digests = Path(inline.work, "mrmega.digests").read_text()    # what MR-MEGA read from each converted input
+    assert digests == Path(parallel.work, "mrmega.digests").read_text() and len(digests.splitlines()) == 6
     with gzip.open(parallel.out / "mrmega.result.gz", "rt") as fh:
         assert len(fh.readlines()) == 11
 
@@ -256,10 +273,45 @@ def test_fixp_failure_keeps_checkpoint(tmp_path, monkeypatch):
     assert "mrmega.result.raw.gz" in os.listdir(env.out)
     assert {"mrmega.in", "mrmega.log", "mrmega.stdout", "fixp.stdout", "summary.json"} <= set(os.listdir(env.out))
     assert "mrmega.result.gz" not in os.listdir(env.out) and env.deleted == []
+    assert not os.path.exists(os.path.join(env.work, "inputs"))
     # MR-MEGA's measurements survive R's failure
     assert s["steps"]["mrmega"]["exit_code"] == 0 and s["steps"]["mrmega"]["peak_rss_mb"] > 0
     assert s["steps"]["fixp"]["exit_code"] == 1 and "peak_rss_note" in s["steps"]["fixp"]
     assert s["files"][1]["pcs"] == [1, 1.25, 1.5, 1.75] and s["pc_markers"]["n_good_pc_markers"] == 10
+
+
+@pytest.fixture
+def worker_sigterm_handler():
+    """main()'s SIGTERM handler, installed around run() and restored after, so a real SIGTERM can't kill pytest."""
+    previous = signal.signal(signal.SIGTERM, _raise_on_sigterm)
+    yield
+    signal.signal(signal.SIGTERM, previous)
+
+
+def test_sigterm_during_mrmega_keeps_its_peak_rss(tmp_path, monkeypatch, worker_sigterm_handler):
+    monkeypatch.setenv("FAKE_MRMEGA", "sigterm")
+    env = _env(tmp_path)
+    s = _failed_run(env)
+    assert s["status"] == "FAILED" and s["failed_step"] == "mrmega" and "SIGTERM" in s["error"]
+    assert s["steps"]["mrmega"]["peak_rss_mb"] > 0      # no ToolError, so no metrics: read from RUSAGE_CHILDREN
+    assert "exit_code" not in s["steps"]["mrmega"] and s["steps"]["mrmega"]["elapsed_s"] >= 0
+    assert {"mrmega.in", "mrmega.stdout", "summary.json"} <= set(os.listdir(env.out))
+
+
+def test_sigterm_during_fixp_keeps_its_peak_rss_and_the_checkpoint(tmp_path, monkeypatch, worker_sigterm_handler):
+    monkeypatch.setenv("FAKE_RSCRIPT", "sigterm")
+    env = _env(tmp_path)
+    s = _failed_run(env)
+    assert s["failed_step"] == "fixp" and "SIGTERM" in s["error"]
+    assert s["steps"]["fixp"]["peak_rss_mb"] > 0 and "peak_rss_note" in s["steps"]["fixp"]
+    assert "mrmega.result.raw.gz" in os.listdir(env.out)
+
+
+def test_steps_that_run_no_tool_get_no_peak_rss(tmp_path):
+    env = _env(tmp_path)
+    env.kwargs["fetch"] = lambda key, local_path: (_ for _ in ()).throw(RuntimeError("no network"))
+    s = _failed_run(env)
+    assert s["failed_step"] == "download" and "peak_rss_mb" not in s["steps"]["download"]
 
 
 def test_fixp_killed_by_signal_says_likely_out_of_memory(tmp_path, monkeypatch):

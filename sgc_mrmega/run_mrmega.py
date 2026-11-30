@@ -7,11 +7,12 @@ and stays there if a later step fails. Only a container the kernel kills outrigh
 
 Work layout (work_dir):
     munged/<name>.tsv.gz       downloaded munged files (each deleted once converted)
-    inputs/<name>.tsv          MR-MEGA input files
+    inputs/<name>.tsv          MR-MEGA input files (the directory is removed once MR-MEGA has exited 0)
     mrmega.in                  the input list: relative inputs/... paths, manifest order
     mrmega.result, .log        MR-MEGA's outputs (cwd=work_dir, -o mrmega); mrmega.stdout is its console output
     mrmega.result.fixedP       fixP.r's output; fixp.stdout is its console output
-    mrmega.result.raw.gz       the checkpoint upload; mrmega.result.gz is the fixP output that is uploaded last
+    mrmega.result.raw.gz       the checkpoint upload (the local copy is deleted once uploaded); mrmega.result.gz
+                               is the fixP output that is uploaded last
     summary.json
 """
 import contextlib
@@ -19,6 +20,7 @@ import gzip
 import json
 import os
 import re
+import resource
 import shutil
 import signal
 import subprocess
@@ -51,6 +53,11 @@ def _raise_on_sigterm(signum, frame):
     raise RuntimeError("terminated by SIGTERM (Batch timeout or Spot reclaim)")
 
 
+def _children_peak_rss_mb() -> float:
+    """RUSAGE_CHILDREN's peak (KiB on Linux) as mrmega.run_tool reports it: the max over every child waited for."""
+    return round(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024, 1)
+
+
 class _Steps:
     """Times each step into `steps` and remembers the one that ran last, which is the one that failed."""
 
@@ -58,14 +65,20 @@ class _Steps:
         self.steps, self.current = steps, None
 
     @contextlib.contextmanager
-    def __call__(self, name: str):
+    def __call__(self, name: str, tool: bool = False):
+        """tool=True marks a step that runs MR-MEGA or fixP, whose peak memory must survive any failure."""
         started = time.monotonic()
         record = self.steps[name] = {"elapsed_s": None}
         self.current = name
         try:
             yield record
-        except mrmega.ToolError as e:
-            record.update(e.metrics)    # the timing and peak memory of a tool that failed are still the measurement
+        except Exception as e:
+            if isinstance(e, mrmega.ToolError):
+                record.update(e.metrics)    # the timing and peak memory of a tool that failed are still the measurement
+            if tool and "peak_rss_mb" not in record:
+                # SIGTERM raises out of subprocess.run, which has already killed and reaped the child, so the
+                # exception carries no metrics; the child's peak is nevertheless in RUSAGE_CHILDREN by now
+                record["peak_rss_mb"] = _children_peak_rss_mb()
             raise
         finally:
             record["elapsed_s"] = round(time.monotonic() - started, 1)    # the step's, not the tool's
@@ -224,19 +237,21 @@ def run(manifest: dict, *, fetch, upload, delete, work_dir: str, workers: int = 
             for entry, stat in zip(summary["files"], stats):
                 entry.update(rows_in=stat["rows_in"], rows_out=stat["rows_out"], dropped=stat["dropped"])
 
-        with step("mrmega") as record:
+        with step("mrmega", tool=True) as record:
             with open(path("mrmega.in"), "w") as f:
                 f.write("".join(f"{p}\n" for p in input_paths))
             summary["command"] = build_command(opts, mrmega.MRMEGA_BIN, "mrmega.in", "mrmega")
             record.update(mrmega.run_mrmega(summary["command"], work_dir))
+        shutil.rmtree(path("inputs"))   # never read again; the biggest files are still to come
 
         with step("checkpoint"):
             _read_mrmega_outputs(summary, work_dir, input_paths)
             _gzip(path("mrmega.result"), path("mrmega.result.raw.gz"), workers)
             _upload_existing(upload, work_dir, ("mrmega.in", "mrmega.log", "mrmega.stdout", "mrmega.result.raw.gz"))
+            os.remove(path("mrmega.result.raw.gz"))     # uploaded; the disk is needed for fixP's output
         _publish_summary(summary, started, work_dir, upload)
 
-        with step("fixp") as record:
+        with step("fixp", tool=True) as record:
             record["peak_rss_note"] = _FIXP_PEAK_NOTE
             record.update(mrmega.run_fixp(work_dir))
 
