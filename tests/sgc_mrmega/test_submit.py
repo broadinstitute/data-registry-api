@@ -142,7 +142,11 @@ def test_submit_uploads_manifest_and_submits(env):
     assert "job-123" in result.output
     assert "aws batch describe-jobs --jobs job-123" in result.output
     out = f"s3://{QA_BUCKET}/sgc/mrmega-test/{test_id}/"
-    assert f"aws s3 cp --recursive {out} ./mrmega-test/{test_id}/" in result.output
+    assert f"aws s3 cp --recursive {out} ~/mrmega-test/{test_id}/" in result.output
+    # the destination is outside the repo: a relative one would put multi-GB results in the working tree, where
+    # `git add .` and `docker build .` (the repo root is the build context) would pick them up
+    download = next(line for line in result.output.splitlines() if "aws s3 cp" in line)
+    assert download.split()[-1].startswith("~/mrmega-test/")
     assert f"aws s3 rm --recursive {out}" in result.output
 
 

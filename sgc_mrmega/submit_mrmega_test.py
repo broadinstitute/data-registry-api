@@ -24,6 +24,7 @@ QA_BUCKET = "dig-data-registry-qa"
 JOB_QUEUE = "sgc-gwas-qc-plots-queue"
 JOB_DEFINITION = "sgc-gwas-mrmega-job"
 TEST_PREFIX = "sgc/mrmega-test"
+DOWNLOAD_DIR = "~/mrmega-test"    # outside the repo: results are multi-GB, and the repo root is the docker build context
 AWS_REGION = os.getenv("AWS_REGION", "us-east-1")
 JOB_SIZE = "16 vCPU, 120 GB memory (122880 MiB), 150 GiB ephemeral storage, 12 h timeout, 1 attempt"
 _REPO = Path(__file__).resolve().parent.parent
@@ -160,7 +161,7 @@ def main(phenotype, db_name, bucket, pc, input_mode, gc, gco, threshold, filters
     out = f"s3://{bucket}/{TEST_PREFIX}/{test_id}/"
     click.echo(f"submitted job {job_id} (test id {test_id})")
     click.echo(f"  status:   aws batch describe-jobs --jobs {job_id}")
-    click.echo(f"  download: aws s3 cp --recursive {out} ./mrmega-test/{test_id}/")
+    click.echo(f"  download: aws s3 cp --recursive {out} {DOWNLOAD_DIR}/{test_id}/")
     click.echo(f"  clean up: aws s3 rm --recursive {out}")
 
 

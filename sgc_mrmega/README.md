@@ -172,10 +172,12 @@ result if MR-MEGA itself had finished.
 ### Download
 
 ```bash
-aws s3 cp --recursive s3://dig-data-registry-qa/sgc/mrmega-test/<test_id>/ ./mrmega-test/<test_id>/
+aws s3 cp --recursive s3://dig-data-registry-qa/sgc/mrmega-test/<test_id>/ ~/mrmega-test/<test_id>/
 ```
 
-Download outside the repo. Sanity checks: `summary.json` has `status: SUCCEEDED` and a
+Results are multi-GB, so download them outside the repo (as above, to `~/mrmega-test/`), never
+to a path under the repo root: it is the Docker build context, and the directory is not in
+`.gitignore` or `.dockerignore`. Sanity checks: `summary.json` has `status: SUCCEEDED` and a
 clean fixP check; the per-file PCs separate the ancestries; and the smallest
 `P.value_association` values in `mrmega.result.gz` sit in the chr 6 HLA region.
 
