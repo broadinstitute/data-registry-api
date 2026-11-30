@@ -27,6 +27,7 @@ TEST_PREFIX = "sgc/mrmega-test"
 AWS_REGION = os.getenv("AWS_REGION", "us-east-1")
 JOB_SIZE = "16 vCPU, 120 GB memory (122880 MiB), 150 GiB ephemeral storage, 12 h timeout, 1 attempt"
 _REPO = Path(__file__).resolve().parent.parent
+_PACKAGE = "sgc_mrmega"    # the only directory the worker image copies
 
 
 def check_target(db_name: str, bucket: str) -> None:
@@ -71,10 +72,11 @@ def submit(*, manifest: dict, s3, batch, job_queue: str, job_definition: str) ->
 
 
 def git_sha() -> str:
-    """HEAD of the repo this code is in, with -dirty when the working tree has any change."""
+    """HEAD of the repo this code is in, with -dirty when sgc_mrmega/ has a change (tracked, or untracked files in
+    it). The worker image is built from that directory alone, so changes elsewhere don't make the run differ."""
     def git(*args):
         return subprocess.run(["git", *args], cwd=_REPO, capture_output=True, text=True, check=True).stdout.strip()
-    return git("rev-parse", "HEAD") + ("-dirty" if git("status", "--porcelain") else "")
+    return git("rev-parse", "HEAD") + ("-dirty" if git("status", "--porcelain", "--", _PACKAGE) else "")
 
 
 def _engine(db_name: str):

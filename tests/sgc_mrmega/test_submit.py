@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import subprocess
 from unittest.mock import MagicMock
 
 import click
@@ -257,15 +258,42 @@ def test_submit_returns_the_job_id():
     assert s3.put_object.call_args.kwargs["Key"] == "sgc/mrmega-test/BMI-20261130T010203-abcd/manifest.json"
 
 
-def test_git_sha_marks_a_dirty_tree(monkeypatch):
-    def fake_run(argv, **kwargs):
-        out = "a" * 40 + "\n" if argv[1] == "rev-parse" else dirty
-        return MagicMock(stdout=out)
-    monkeypatch.setattr(sub.subprocess, "run", fake_run)
-    dirty = ""
-    assert git_sha() == "a" * 40
-    dirty = " M sgc_mrmega/options.py\n"
-    assert git_sha() == "a" * 40 + "-dirty"
+@pytest.fixture
+def tmp_repo(tmp_path, monkeypatch):
+    """A tiny git repo with one commit holding sgc_mrmega/a.py, standing in for the code's repo."""
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args],
+                       cwd=tmp_path, check=True, capture_output=True)
+    git("init", "-q")
+    (tmp_path / "sgc_mrmega").mkdir()
+    (tmp_path / "sgc_mrmega" / "a.py").write_text("x = 1\n")
+    git("add", "sgc_mrmega/a.py")
+    git("commit", "-q", "-m", "init")
+    monkeypatch.setattr(sub, "_REPO", tmp_path)
+    return tmp_path
+
+
+def test_git_sha_is_clean_for_a_clean_tree(tmp_repo):
+    assert re.fullmatch(r"[0-9a-f]{40}", git_sha())
+
+
+def test_git_sha_ignores_untracked_files_outside_the_package(tmp_repo):
+    (tmp_repo / "docs").mkdir()
+    (tmp_repo / "docs" / "plan.md").write_text("notes\n")
+    (tmp_repo / ".superpowers").mkdir()
+    (tmp_repo / ".superpowers" / "ledger.md").write_text("notes\n")
+    (tmp_repo / "README.md").write_text("changed outside the package\n")
+    assert re.fullmatch(r"[0-9a-f]{40}", git_sha())
+
+
+def test_git_sha_marks_a_modified_file_in_the_package(tmp_repo):
+    (tmp_repo / "sgc_mrmega" / "a.py").write_text("x = 2\n")
+    assert re.fullmatch(r"[0-9a-f]{40}-dirty", git_sha())
+
+
+def test_git_sha_marks_an_untracked_file_in_the_package(tmp_repo):
+    (tmp_repo / "sgc_mrmega" / "new.py").write_text("y = 1\n")
+    assert re.fullmatch(r"[0-9a-f]{40}-dirty", git_sha())
 
 
 def test_git_sha_in_this_repo():
