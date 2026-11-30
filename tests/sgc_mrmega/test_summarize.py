@@ -93,6 +93,17 @@ def test_fixp_check_thresholds_and_all_three_p_columns(tmp_path):
     assert check["max_rel_diff_raw_p_gt_1e-12"] == pytest.approx(0.5)
 
 
+def test_real_mrmega_nan_heterogeneity_p_values(tmp_path):
+    # Captured from MR-MEGA v0.2 and fixP.r: a marker whose cohorts agree exactly has chisq_het 0, which MR-MEGA
+    # prints as a nan p-value and fixP.r turns into 1. Its association chisq is 1350, and the raw p of 1.9082e-17
+    # is off by 270 orders of magnitude (fixP.r: 4.8e-291).
+    rows = [_row("1:1000000:A:G", raw_p=("1.9082e-17", "nan", "nan"), fixed_p=("4.79922831514042e-291", "1", "1"))]
+    raw, fixed = _write_pair(tmp_path, rows)
+    s = summarize_results(raw, fixed, 3)
+    assert s["n_analysed"] == 1 and s["n_genome_wide_sig"] == 1
+    assert s["fixp_check"] == {"n_values_changed": 1, "max_rel_diff_raw_p_gt_1e-12": 0.0, "n_underflow_recovered": 1}
+
+
 def test_fixp_check_without_any_finite_pair(tmp_path):
     raw, fixed = _write_pair(tmp_path, [_row("rs1", 1, "SmallCohortCount")])
     assert summarize_results(raw, fixed, 3)["fixp_check"] == \

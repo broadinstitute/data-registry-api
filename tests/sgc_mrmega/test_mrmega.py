@@ -102,6 +102,45 @@ def test_parse_log_without_the_pc_block():
     assert parse_log("Lambda:1.0\n") == {"pcs": {}, "lambdas": [1.0], "gco_lambda": None}
 
 
+# The end of a real MR-MEGA v0.2 log (6 cohorts, --pc 3 --qt --gco), captured by the end-to-end test in the image.
+# The cohort list and the PC block both name the input paths; the PC header has pc names, PC0..PC2.
+REAL_V02_LOG = """\
+Cohorts list:
+inputs/EUR_DS0_f0.tsv
+inputs/EAS_DS1_f1.tsv
+inputs/SAS_DS2_f2.tsv
+inputs/MID_DS3_f3.tsv
+inputs/AFR_DS4_f4.tsv
+inputs/AMR_DS5_f5.tsv
+Lambda:1.02015
+Lambda:1.01044
+Lambda:1.003
+Lambda:1.01267
+Lambda:0.975718
+Lambda:1.08324
+Principal components:
+PCs PC0 PC1 PC2
+inputs/EUR_DS0_f0.tsv -0.0775693 0.0163953 -0.011758
+inputs/EAS_DS1_f1.tsv 0.0145608 -0.00198201 0.0123995
+inputs/SAS_DS2_f2.tsv -0.015148 -0.0203069 -0.00300872
+inputs/MID_DS3_f3.tsv 0.0473736 -0.00623997 -0.018357
+inputs/AFR_DS4_f4.tsv 0.0774594 0.0149432 0.00562924
+inputs/AMR_DS5_f5.tsv -0.0466766 -0.00280963 0.015095
+
+GCO Lambda:1.01789
+Analysis finished.
+"""
+
+
+def test_parse_log_real_mrmega_v02_log():
+    parsed = parse_log(REAL_V02_LOG)
+    assert parsed["lambdas"] == [1.02015, 1.01044, 1.003, 1.01267, 0.975718, 1.08324]
+    assert parsed["gco_lambda"] == 1.01789
+    assert list(parsed["pcs"]) == [f"inputs/{n}.tsv" for n in
+                                   ("EUR_DS0_f0", "EAS_DS1_f1", "SAS_DS2_f2", "MID_DS3_f3", "AFR_DS4_f4", "AMR_DS5_f5")]
+    assert parsed["pcs"]["inputs/MID_DS3_f3.tsv"] == [0.0473736, -0.00623997, -0.018357]
+
+
 def test_parse_stdout():
     assert parse_stdout("Altogether 812 good markers.\nSelected 640 independent variants for EAF correlation calculation\n") == \
         {"n_good_pc_markers": 812, "n_selected_pc_markers": 640}
