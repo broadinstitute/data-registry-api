@@ -43,6 +43,7 @@ _CONTENT_TYPES = {".json": "application/json", ".gz": "application/gzip"}   # an
 _LOG_NAMES = ("mrmega.in", "mrmega.log", "mrmega.stdout", "fixp.stdout")
 _FIXP_PEAK_NOTE = "RUSAGE_CHILDREN max over all children so far; equals MR-MEGA's peak when R peaked lower"
 _NO_MARKERS = "no markers analysed: every marker was in fewer than pc+3 files or collinear"
+_PROGRESS = "[mrmega]"      # prefix of the one-line step progress messages, so `grep '\[mrmega\]'` finds them
 
 
 class RunFailed(RuntimeError):
@@ -59,7 +60,9 @@ def _children_peak_rss_mb() -> float:
 
 
 class _Steps:
-    """Times each step into `steps` and remembers the one that ran last, which is the one that failed."""
+    """Times each step into `steps` and remembers the one that ran last, which is the one that failed. Each step
+    also prints a start line and an end line (`[mrmega] done <step> <s>s peak_rss_mb=<n>`, or `[mrmega] failed
+    <step> <ErrorType> ...`), the only sign of progress in the log until the run ends."""
 
     def __init__(self, steps: dict):
         self.steps, self.current = steps, None
@@ -70,9 +73,13 @@ class _Steps:
         started = time.monotonic()
         record = self.steps[name] = {"elapsed_s": None}
         self.current = name
+        click.echo(f"{_PROGRESS} start {name}")     # the run is hours long: the log is how the operator follows it
+        failure = "interrupted"     # what an exit that is not an Exception (say KeyboardInterrupt) leaves behind
         try:
             yield record
+            failure = None
         except Exception as e:
+            failure = type(e).__name__
             if isinstance(e, mrmega.ToolError):
                 record.update(e.metrics)    # the timing and peak memory of a tool that failed are still the measurement
             if tool and "peak_rss_mb" not in record:
@@ -82,6 +89,8 @@ class _Steps:
             raise
         finally:
             record["elapsed_s"] = round(time.monotonic() - started, 1)    # the step's, not the tool's
+            outcome = f"done {name}" if failure is None else f"failed {name} {failure}"
+            click.echo(f"{_PROGRESS} {outcome} {record['elapsed_s']}s peak_rss_mb={_children_peak_rss_mb()}")
 
 
 def _image_git_sha() -> str | None:

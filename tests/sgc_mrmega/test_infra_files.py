@@ -94,6 +94,45 @@ def test_readme_provenance_matches_the_files():
     assert "https://tools.gi.ut.ee/tools/MR-MEGA_v0.2.zip" in readme and "https://tools.gi.ut.ee/tools/fixP.r" in readme
 
 
+GUARD = 'test -z "$(git status --porcelain -- sgc_mrmega)" || { echo "commit sgc_mrmega/ first"; false; }'
+
+
+def _section(readme, heading):
+    """The text under a `### heading` (or `## heading`), up to the next heading."""
+    return re.search(rf"^#{{2,3}} {re.escape(heading)}\n(.*?)(?=^#{{2,3}} |\Z)", readme, re.M | re.S).group(1)
+
+
+def test_readme_builds_only_from_a_clean_package():
+    # the image records HEAD's sha, so an uncommitted edit would pass for the committed code
+    readme = (PACKAGE / "README.md").read_text()
+    builds = [m.start() for m in re.finditer(r"docker build", readme)]
+    guards = [m.start() for m in re.finditer(re.escape(GUARD), readme)]
+    assert len(builds) == 1 and len(guards) == 1 and guards[0] < builds[0]
+    build_block = _section(readme, "Build and push the image")
+    assert build_block.index(GUARD) < build_block.index("SHA=$(git rev-parse HEAD)") < build_block.index("docker build")
+
+
+def test_readme_smoke_run_checks_that_the_image_matches_the_manifest():
+    smoke = _section((PACKAGE / "README.md").read_text(), "Smoke run")
+    assert "git_sha_image" in smoke and "git_sha_manifest" in smoke and "SUCCEEDED" in smoke
+
+
+def test_readme_oom_text_matches_what_the_worker_reports():
+    from sgc_mrmega.mrmega import ToolError
+    from sgc_mrmega.run_mrmega import _error_text
+    monitor = _section((PACKAGE / "README.md").read_text(), "Monitor")
+    suffix = _error_text(ToolError("x", {"exit_code": -9})).removeprefix("x").strip()    # as the worker words it
+    assert suffix == "(killed by signal 9 — likely out of memory)" and suffix in monitor
+    assert "failed_step" in monitor and "exit code 1" in monitor and "exit code 137" in monitor
+    assert "worker itself" in monitor and "report" in monitor and "not retry" in monitor
+
+
+def test_readme_fixp_check_is_a_guide_not_a_hard_rule():
+    download = _section((PACKAGE / "README.md").read_text(), "Download")
+    assert "max_rel_diff_raw_p_gt_1e-12" in download and "1e-4" in download and "guide" in download
+    assert "2.4e-5" in download and "n_values_changed" in download and "expected" in download
+
+
 def test_worker_import_graph_is_light():
     # the image has stdlib + boto3 + click only
     code = ("import sys, sgc_mrmega.run_mrmega; "

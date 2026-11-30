@@ -2,6 +2,7 @@ import gzip
 import io
 import json
 import os
+import re
 import shutil
 import signal
 from datetime import datetime
@@ -210,6 +211,40 @@ def test_success_writes_final_outputs(tmp_path):
         assert "P.value_association" in header and "P-value_association" not in header
         assert len(fh.readlines()) == 10
     assert env.deleted == ["mrmega.result.raw.gz"]
+
+
+STEPS = ("validate", "download", "convert", "mrmega", "checkpoint", "fixp", "summarise", "upload")
+
+
+def _progress(capsys):
+    return [line for line in capsys.readouterr().out.splitlines() if line.startswith("[mrmega] ")]
+
+
+def test_every_step_prints_a_start_and_an_end_line(tmp_path, capsys):
+    env = _env(tmp_path)
+    run(env.manifest, **env.kwargs)
+    lines = _progress(capsys)
+    assert len(lines) == 2 * len(STEPS)
+    for i, name in enumerate(STEPS):
+        assert lines[2 * i] == f"[mrmega] start {name}"
+        end = lines[2 * i + 1]
+        assert re.fullmatch(rf"\[mrmega\] done {name} \d+\.\d+s peak_rss_mb=\d+\.\d+", end), end
+
+
+def test_the_end_line_of_a_failed_step_names_the_step_and_error_type(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("FAKE_MRMEGA", "fail")
+    _failed_run(_env(tmp_path))
+    lines = _progress(capsys)
+    assert lines[-2] == "[mrmega] start mrmega"
+    assert re.fullmatch(r"\[mrmega\] failed mrmega ToolError \d+\.\d+s peak_rss_mb=\d+\.\d+", lines[-1]), lines[-1]
+    assert "[mrmega] start checkpoint" not in lines     # nothing ran past the failure
+
+
+def test_a_step_that_fails_before_any_tool_still_gets_an_end_line(tmp_path, capsys):
+    env = _env(tmp_path)
+    env.kwargs["fetch"] = lambda key, local_path: (_ for _ in ()).throw(OSError("no network"))
+    _failed_run(env)
+    assert _progress(capsys)[-1].startswith("[mrmega] failed download OSError ")
 
 
 def test_checkpoint_is_uploaded_before_fixp_and_marked_running(tmp_path):

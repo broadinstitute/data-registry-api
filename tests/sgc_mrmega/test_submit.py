@@ -79,11 +79,25 @@ def test_output_shows_the_selection_and_the_estimate(env):
     assert result.exit_code == 0, out
     assert "EUR: 2 files" in out and "AFR: 4 files" in out
     assert "DS1" in out and "cases=10" in out and "controls=20" in out and "munge_n_out=10000000" in out
+    # each selected file's line starts with its id: that is what the operator picks --file-id values from
+    for n in range(1, 7):
+        assert re.search(rf"^ +f{n} +DS{n} +cases=10 controls=20 munge_n_out=", out, re.M), out
     assert "f7" in out and "genome build 'GRCh37' is not GRCh38" in out    # skipped, with the reason
     assert "MR-MEGA -i mrmega.in -o mrmega --pc 3 --qt" in out
     assert '"min_files": 6' in out
     assert "distinct-marker count is only known after the run" in out
     assert "16 vCPU" in out and "120 GB" in out
+
+
+@pytest.mark.parametrize("flags", [(), ("--dry-run",)])
+def test_inconsistent_munge_thresholds_are_a_usage_error(env, flags):
+    env.rows = [_row(1, munge_maf_min=0.001), *[_row(i) for i in range(2, 7)]]
+    result = env.run(*flags)
+    assert result.exit_code == 2, result.output
+    assert "munge_maf_min must be the same on every file" in result.output
+    assert "Traceback" not in result.output
+    assert isinstance(result.exception, SystemExit)    # a click usage error, not an uncaught ManifestError
+    _assert_no_aws_calls(env)
 
 
 def test_refuses_below_min_files(env):

@@ -103,9 +103,12 @@ aws cloudformation deploy --stack-name sgc-gwas-mrmega \
 Worker images are built manually (CI and the fabfile do not rebuild them), so a code
 change here is inert until the image is rebuilt and pushed. The build context is the
 repo root. Tag the image with the git sha, and also `latest`, which is what the job
-definition runs.
+definition runs. The image records `HEAD`'s sha, so the first line refuses to build
+while `sgc_mrmega/` has uncommitted changes (an edited image would otherwise pass for
+the committed code); if it prints its message, stop and commit first.
 
 ```bash
+test -z "$(git status --porcelain -- sgc_mrmega)" || { echo "commit sgc_mrmega/ first"; false; }
 SHA=$(git rev-parse HEAD)
 ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
 REGISTRY=$ACCOUNT.dkr.ecr.us-east-1.amazonaws.com
@@ -123,8 +126,9 @@ driver recorded, so a result traces to the exact unmerged commit.
 
 ### Dry run
 
-Shows the selected files per ancestry, the skipped files and why, the options, the
-exact MR-MEGA command and a memory estimate. It submits nothing and uploads nothing.
+Shows the selected files per ancestry (each line starts with the file id, which is what
+`--file-id` takes), the skipped files and why, the options, the exact MR-MEGA command
+and a memory estimate. It submits nothing and uploads nothing.
 
 ```bash
 python -m sgc_mrmega.submit_mrmega_test --phenotype PSOR \
@@ -141,6 +145,17 @@ about six of the smallest files, one per ancestry, chosen from the dry-run listi
 python -m sgc_mrmega.submit_mrmega_test --phenotype PSOR \
   --db-name dataregistry_qa --bucket dig-data-registry-qa \
   --file-id <id1> --file-id <id2> --file-id <id3> --file-id <id4> --file-id <id5> --file-id <id6>
+```
+
+Once it has finished, check that the image is the code the driver recorded: in its
+`summary.json` (see Download), `status` is `SUCCEEDED` and `git_sha_image` equals
+`git_sha_manifest`. If they differ, or the manifest's sha ends in `-dirty`, the image was
+built from other code than the driver saw; rebuild it from a clean `sgc_mrmega/` and
+rerun the smoke run before the full run.
+
+```bash
+aws s3 cp s3://dig-data-registry-qa/sgc/mrmega-test/<test_id>/summary.json - |
+  python -c 'import json, sys; s = json.load(sys.stdin); print(s["status"], s["git_sha_image"] == s["git_sha_manifest"])'
 ```
 
 ### Full run
@@ -163,11 +178,29 @@ aws batch describe-jobs --jobs <job-id> --query 'jobs[0].[status,statusReason,co
 aws logs tail /aws/batch/sgc-gwas-mrmega --follow
 ```
 
-A container that runs out of memory is killed outright: the job shows exit code 137
-and no SUCCEEDED `summary.json`. That is a valid result ("the memory was not
-enough"); report it rather than retrying. Every other failure uploads a FAILED
-`summary.json`, with the failing step and the log tail, and keeps the raw MR-MEGA
-result if MR-MEGA itself had finished.
+The worker prints one line when each step starts and one when it ends, so the log shows
+how far a run has got: `[mrmega] start mrmega`, then `[mrmega] done mrmega 5231.4s
+peak_rss_mb=45678.9` (the largest peak of any child process so far, such as MR-MEGA, R
+and the conversion workers, not the worker's own), or `[mrmega] failed mrmega ToolError
+...` when a step fails. Follow them with
+`aws logs tail /aws/batch/sgc-gwas-mrmega --follow | grep '\[mrmega\]'`.
+
+Running out of memory is a valid result ("the memory was not enough"): report it, do
+not retry. It shows up in one of two ways.
+
+- Most likely, the kernel kills the biggest process, which is MR-MEGA or R (a child of
+  the worker), not the worker. The worker survives, so the job exits with exit code 1
+  and uploads a FAILED `summary.json` whose `failed_step` is `mrmega` or `fixp`, whose
+  `error` ends with "(killed by signal 9 — likely out of memory)", and whose step
+  records the peak memory it reached. The raw MR-MEGA result is kept when it was fixP
+  that was killed.
+- Only if the Python worker itself is killed does the job show exit code 137 with no
+  `summary.json` update: no summary at all when that happened before MR-MEGA finished,
+  or the RUNNING one the checkpoint uploaded.
+
+Every other failure also uploads a FAILED `summary.json`, with the failing step and the
+error, plus whichever logs exist, and keeps the raw MR-MEGA result if MR-MEGA itself had
+finished.
 
 ### Download
 
@@ -177,9 +210,18 @@ aws s3 cp --recursive s3://dig-data-registry-qa/sgc/mrmega-test/<test_id>/ ~/mrm
 
 Results are multi-GB, so download them outside the repo (as above, to `~/mrmega-test/`), never
 to a path under the repo root: it is the Docker build context, and the directory is not in
-`.gitignore` or `.dockerignore`. Sanity checks: `summary.json` has `status: SUCCEEDED` and a
-clean fixP check; the per-file PCs separate the ancestries; and the smallest
-`P.value_association` values in `mrmega.result.gz` sit in the chr 6 HLA region.
+`.gitignore` or `.dockerignore`. Sanity checks:
+
+- `summary.json` has `status: SUCCEEDED`.
+- The fixP check is plausible. `fixp_check.max_rel_diff_raw_p_gt_1e-12` below about 1e-4
+  is a guide, not a hard rule: the synthetic end-to-end test already reached 2.4e-5,
+  because MR-MEGA prints its p-values with 6 significant digits and its own computation
+  has error besides. A value near or somewhat over 1e-4 is a reason to look at the
+  p-values, not to fail the run. `n_values_changed` close to the total number of p-values
+  (3 per marker) is expected, not a fault: fixP rewrites every one at full precision.
+- The per-file PCs separate the ancestries.
+- The smallest `P.value_association` values in `mrmega.result.gz` sit in the chr 6 HLA
+  region.
 
 ### Clean up
 

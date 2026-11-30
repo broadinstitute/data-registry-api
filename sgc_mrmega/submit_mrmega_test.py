@@ -100,7 +100,8 @@ def _show_files(files: list[dict], skipped: list[dict]) -> None:
         group = list(group)
         click.echo(f"{ancestry}: {len(group)} files")
         for f in group:
-            click.echo(f"  {f['dataset']}  cases={f['cases']} controls={f['controls']} munge_n_out={f['munge_n_out']}")
+            click.echo(f"  {f['file_id']}  {f['dataset']}  "
+                       f"cases={f['cases']} controls={f['controls']} munge_n_out={f['munge_n_out']}")
     if skipped:
         click.echo(f"{len(skipped)} files skipped")
         for s in skipped:
@@ -150,9 +151,12 @@ def main(phenotype, db_name, bucket, pc, input_mode, gc, gco, threshold, filters
         click.echo(f"{len(files)} files; need at least {opts.min_files}")
         raise click.exceptions.Exit(2)
 
-    manifest = build_manifest(test_id=test_id, phenotype=phenotype, bucket=bucket, source_db=db_name,
-                              created_by=getpass.getuser(), git_sha=git_sha(), created_at=now, options=opts,
-                              files=files, skipped=skipped)
+    try:
+        manifest = build_manifest(test_id=test_id, phenotype=phenotype, bucket=bucket, source_db=db_name,
+                                  created_by=getpass.getuser(), git_sha=git_sha(), created_at=now, options=opts,
+                                  files=files, skipped=skipped)
+    except ManifestError as e:      # e.g. the files were munged with different thresholds
+        raise click.UsageError(str(e)) from e
     if dry_run:
         click.echo(f"dry run, nothing submitted; test id {test_id}")
         return
