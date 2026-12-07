@@ -14,6 +14,7 @@ Work layout (work_dir):
                                       <prefix>freq_1.tbl[.info]; PROCESS ../work/...
     metal_final.tbl                   pass-1 table with the frequency columns replaced (the raw
                                       pass-1/pass-2 tables are deleted once it is written)
+    pos_index_*/                      scratch for metal.pos.tsv.gz (sorted on disk), deleted afterwards
 
 Sizing (METAL 2020-05-05, measured): METAL keeps every distinct marker in memory, ~500-550 B
 each. The main pass (ANALYZE HETEROGENEITY, which re-reads every input) costs ~12 us per input
@@ -28,6 +29,7 @@ always comes from pass 1.
 """
 import gzip
 import json
+import logging
 import math
 import os
 import re
@@ -44,10 +46,13 @@ import click
 import pandas as pd
 
 from sgc_ma import select as sel
+from sgc_metal.pos_index import FOREST_INDEX_NAME, write_pos_index
 from sgc_metal.script import outfile_prefix, render_script, sanitise, tbl_path
 from sgc_metal.summarize import (FREQ_NONE, FREQ_PASS1, FREQ_PASS2, build_caveats, build_summary,
                                  summarize_tbl)
 from sgc_metal.tbl import TBL_COLUMNS
+
+logger = logging.getLogger(__name__)
 
 METAL_BIN = os.environ.get("METAL_BIN", "metal")
 # Written by the Dockerfile (git rev-parse HEAD of the METAL checkout the binary was built from).
@@ -76,6 +81,8 @@ _HEADER_KEY = TBL_COLUMNS[0].encode()  # "MarkerName": the header line sorts in 
 
 UPLOAD_NAMES = ["metal.tbl.gz", "metal.tbl.info", "metal.log", "metal.txt", "manhattan.png", "qq.png",
                 "summary.json", "summary.tsv", "top_loci.tsv",
+                # position-sorted BGZF copy of metal.tbl.gz + its tabix index (forest-plot lookups)
+                FOREST_INDEX_NAME, FOREST_INDEX_NAME + ".tbi",
                 # frequency pass; only produced when some (not all) used cohorts report EAF
                 "metal_freq.tbl.gz", "metal_freq.tbl.info", "metal_freq.log", "metal_freq.txt"]
 
@@ -84,7 +91,8 @@ LOG_NAMES = ["metal.log", "metal.txt", "metal_freq.log", "metal_freq.txt"]
 
 # Keyed on the last extension only: "metal.tbl.info" -> ".info".
 CONTENT_TYPES = {".png": "image/png", ".json": "application/json", ".tsv": "text/tab-separated-values",
-                 ".gz": "application/gzip", ".info": "text/plain", ".log": "text/plain", ".txt": "text/plain"}
+                 ".gz": "application/gzip", ".info": "text/plain", ".log": "text/plain", ".txt": "text/plain",
+                 ".tbi": "application/octet-stream"}
 
 
 class MetalError(RuntimeError):
@@ -438,6 +446,7 @@ def meta_analyze(cohorts: list[dict], fetch_fn, work_dir: str, out_dir: str, *, 
         _save_logs(work_dir, out_dir)
 
     _gzip_copy(final_tbl, os.path.join(out_dir, "metal.tbl.gz"))
+    forest_index = _write_forest_index(final_tbl, out_dir, work_dir)
     shutil.copyfile(tbl + ".info", os.path.join(out_dir, "metal.tbl.info"))
 
     used = [{**co, "metal_n_markers_processed": log_stats.get(p, {}).get("n_markers_processed"),
@@ -450,11 +459,25 @@ def meta_analyze(cohorts: list[dict], fetch_fn, work_dir: str, out_dir: str, *, 
                             caveats=build_caveats(freq_source=freq_source, maf_min=maf_min, info_min=info_min,
                                                   n_allele_mismatch=n_allele_mismatch),
                             extra={"freq_source": freq_source, "n_cohorts_with_eaf": len(eaf_paths),
-                                   "metal_runs": metal_runs})
+                                   "metal_runs": metal_runs, **forest_index})
     with open(os.path.join(out_dir, "summary.json"), "w") as fh:
         json.dump(summary, fh, indent=2)
     pd.DataFrame(summary["per_cohort"]).to_csv(os.path.join(out_dir, "summary.tsv"), sep="\t", index=False)
     return summary
+
+
+def _write_forest_index(final_tbl: str, out_dir: str, work_dir: str) -> dict:
+    """Write the forest-plot position index. Returns the summary keys that say how it went:
+    {"forest_index": name} on success, else {"forest_index_error": text}. The index is a side
+    product, so a failure to write it is logged and leaves no partial files, but does not fail the run."""
+    try:
+        write_pos_index(final_tbl, out_dir, work_dir)
+    except Exception as e:
+        error = str(e) or type(e).__name__
+        logger.warning("could not write the forest-plot index %s: %s", FOREST_INDEX_NAME, error)
+        _remove(os.path.join(out_dir, name) for name in (FOREST_INDEX_NAME, FOREST_INDEX_NAME + ".tbi"))
+        return {"forest_index_error": error}
+    return {"forest_index": FOREST_INDEX_NAME}
 
 
 def _raise_on_sigterm(signum, frame):

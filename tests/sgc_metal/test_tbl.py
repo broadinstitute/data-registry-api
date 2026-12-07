@@ -3,8 +3,8 @@ import math
 
 import pytest
 
-from sgc_metal.tbl import (TBL_COLUMNS, TOP_LOCI_COLUMNS, TblRow, direction_stats, iter_tbl, parse_marker,
-                           parse_pvalue, row_to_locus)
+from sgc_metal.tbl import (TBL_COLUMNS, TOP_LOCI_COLUMNS, TblRow, allele1_is_alt, direction_stats, effect_is_alt,
+                           iter_tbl, parse_marker, parse_pvalue, row_to_locus)
 
 GOOD = ["1:100:A:G", "g", "a", "0.3", "0.01", "0.25", "0.35", "0.12", "0.02", "1e-6", "++?", "45.0", "1.8",
         "1", "0.18", "300", "900"]
@@ -146,3 +146,32 @@ def test_iter_tbl_missing_pvalue_raises(tmp_path, bad):
     g[9] = bad
     with pytest.raises(ValueError):
         list(iter_tbl(_write(tmp_path / "x.tbl", [g])))
+
+
+def test_effect_is_alt_cases():
+    assert effect_is_alt("g", "a", "A", "G") is True
+    assert effect_is_alt("A", "G", "A", "G") is False
+    assert effect_is_alt("TA", "T", "A", "AT") is True       # indel reported in another form
+    assert effect_is_alt("C", "T", "A", "G") is None
+
+
+def test_effect_is_alt_indel_other_form_by_length():
+    # marker AT>A: the longer reported allele stands for REF, the shorter for ALT
+    assert effect_is_alt("TA", "T", "AT", "A") is False
+    assert effect_is_alt("T", "TA", "AT", "A") is True
+    assert effect_is_alt("CTT", "C", "C", "CTT") is True      # plain match on the insertion
+    assert effect_is_alt("G", "GTT", "C", "CTT") is False     # insertion in another form
+
+
+def test_effect_is_alt_unresolved_when_lengths_do_not_tell():
+    assert effect_is_alt("TA", "CG", "AT", "GC") is None      # MNP reported differently
+    assert effect_is_alt("TA", "TC", "AT", "A") is None       # reported alleles of one length
+
+
+@pytest.mark.parametrize("a1, a2, marker", [
+    ("g", "a", "1:100:A:G"), ("A", "G", "1:100:A:G"), ("TA", "T", "1:300:AT:A"), ("T", "TA", "1:300:AT:A"),
+    ("G", "GTT", "2:50:C:CTT"), ("TA", "CG", "1:300:AT:GC"), ("C", "T", "1:100:A:G"),
+])
+def test_allele1_is_alt_delegates_to_effect_is_alt(a1, a2, marker):
+    r = _r(marker, a1.upper(), a2.upper())
+    assert allele1_is_alt(r) == effect_is_alt(r.allele1, r.allele2, r.ref, r.alt)

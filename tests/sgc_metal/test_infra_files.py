@@ -33,3 +33,9 @@ def test_dockerfile_pins_bases_and_records_metal_commit():
     assert froms == ["debian:bookworm-slim", "python:3.12-slim-bookworm"]
     assert "git -C METAL rev-parse HEAD" in d
     assert run_metal.METAL_COMMIT_FILE in d  # where metal_version() reads it
+
+
+def test_worker_requirements_include_pysam():
+    # metal.pos.tsv.gz is BGZF-compressed and tabix-indexed with pysam inside the METAL image
+    assert "pysam" in (ROOT / "sgc_ma/requirements.txt").read_text()
+    assert "sgc_ma/requirements.txt" in (ROOT / "sgc_metal/Dockerfile").read_text()

@@ -2494,7 +2494,7 @@ from dataregistry.api.sgc_ma_results import (  # noqa: F401,E402 — re-exported
 
 from dataregistry.api.sgc_munge_results import (  # noqa: F401 — re-exported for API/driver callers
     MUNGE_UPDATABLE, _MUNGE_SELECT_COLS, _format_sgc_munge_row, insert_sgc_munge_result_pending,
-    update_sgc_munge_result, get_sgc_munge_result, list_sgc_munge_results)
+    update_sgc_munge_result, get_sgc_munge_result, get_sgc_munge_results_for_files, list_sgc_munge_results)
 
 
 def insert_sgc_liftover_pending(engine, file_id: str, source_build: str, target_build: str,

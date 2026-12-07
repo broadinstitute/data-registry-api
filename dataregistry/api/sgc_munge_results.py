@@ -7,7 +7,7 @@ import json
 import uuid
 from typing import Optional
 
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 
 
 _MUNGE_RESULT_COLS = ("batch_job_id", "n_in", "n_out", "n_with_rsid", "n_swapped", "n_dropped",
@@ -92,6 +92,19 @@ def get_sgc_munge_result(engine, file_id_hex: str) -> Optional[dict]:
         row = conn.execute(text(f"SELECT {_MUNGE_SELECT_COLS} FROM sgc_gwas_munge_results mu "
                                 "WHERE mu.file_id = :file_id"), {'file_id': file_id_hex}).fetchone()
     return _format_sgc_munge_row(dict(row._mapping)) if row else None
+
+
+def get_sgc_munge_results_for_files(engine, file_ids_hex: list) -> dict:
+    """The munge-result rows for several files (hex ids) in one query, as {file_id: row}. A file
+    with no row is missing from the result. An empty list returns {} without touching the DB."""
+    if not file_ids_hex:
+        return {}
+    stmt = text(f"SELECT {_MUNGE_SELECT_COLS} FROM sgc_gwas_munge_results mu "
+                "WHERE mu.file_id IN :ids").bindparams(bindparam("ids", expanding=True))
+    with engine.connect() as conn:
+        rows = conn.execute(stmt, {'ids': list(file_ids_hex)}).fetchall()
+    formatted = (_format_sgc_munge_row(dict(r._mapping)) for r in rows)
+    return {d['file_id']: d for d in formatted}
 
 
 def list_sgc_munge_results(engine) -> list:

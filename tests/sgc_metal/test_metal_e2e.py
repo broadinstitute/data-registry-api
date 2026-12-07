@@ -5,7 +5,7 @@ import pytest
 
 from sgc_metal.script import outfile_prefix, render_script, tbl_path
 from sgc_metal.tbl import iter_tbl
-from tests.sgc_metal.fixtures import write_munged
+from tests.sgc_metal.fixtures import bgzf_block_count, write_munged, write_munged_bgzf
 
 pytestmark = pytest.mark.skipif(
     shutil.which(os.environ.get("METAL_BIN", "metal")) is None,
@@ -65,6 +65,47 @@ def _run(tmp_path, cohort_b):
     run_metal_script(script, str(tmp_path))
     return {f"{r.chromosome}:{r.position}": r
             for r in iter_tbl(tbl_path(str(tmp_path), prefix))}
+
+
+N_MANY = 4000     # about 250 KB of text per cohort: several 64 KB BGZF blocks
+
+
+def _many_rows(n):
+    return [_row(f"1:{1000 + i}:A:G", "G", "A", 0.05 + (i % 9) / 100, 0.1, 0.05, 0.3) for i in range(n)]
+
+
+def _run_many(base, write, n):
+    """METAL over two cohorts of n rows each, written by `write`; the .tbl rows by marker, and METAL's own count
+    of the rows it processed from each input."""
+    from sgc_metal.run_metal import check_metal_output, parse_process_log, run_metal_script
+
+    work = base / "work"
+    work.mkdir(parents=True)
+    paths = []
+    for name in ("A", "B"):
+        path = write(str(work / f"{name}.tsv.gz"), _many_rows(n))
+        paths.append(f"work/{name}.tsv.gz")
+    prefix = outfile_prefix("T", "X", "All")
+    log = run_metal_script(render_script(paths, prefix), str(base))
+    check_metal_output(log, tbl_path(str(base), prefix), 2)          # METAL used both inputs
+    rows = {f"{r.chromosome}:{r.position}": r for r in iter_tbl(tbl_path(str(base), prefix))}
+    return rows, parse_process_log(log)
+
+
+def test_metal_reads_every_row_of_multi_block_bgzf_inputs(tmp_path):
+    # Since munge 1.2 METAL's inputs are BGZF: many gzip members, not one. Nothing else shows METAL
+    # reads past the first block, so compare its processed and output counts with a plain gzip run.
+    plain_rows, plain_stats = _run_many(tmp_path / "plain", write_munged, N_MANY)
+    bgzf_rows, bgzf_stats = _run_many(tmp_path / "bgzf", write_munged_bgzf, N_MANY)
+    for name in ("A", "B"):
+        assert bgzf_block_count(str(tmp_path / "bgzf" / "work" / f"{name}.tsv.gz")) >= 3     # the premise: several blocks
+    assert len(plain_rows) == N_MANY and len(bgzf_rows) == N_MANY
+    assert set(bgzf_rows) == set(plain_rows) and f"1:{1000 + N_MANY - 1}" in bgzf_rows        # the last block's rows
+    assert {p: s["n_markers_processed"] for p, s in bgzf_stats.items()} == \
+        {"work/A.tsv.gz": N_MANY, "work/B.tsv.gz": N_MANY} == \
+        {p: s["n_markers_processed"] for p, s in plain_stats.items()}
+    assert all(r.n_cohorts == 2 and r.ncases == 200 and r.ncontrols == 400 for r in bgzf_rows.values())
+    assert all(bgzf_rows[m].effect == plain_rows[m].effect for m in plain_rows)
 
 
 def test_metal_two_cohorts_direction_and_custom_sums(tmp_path):

@@ -8,8 +8,10 @@ Two passes around one bulk dbSNP query. Pass 1 filters, orients and normalises e
 row and stages it on disk per contig, collecting the positions to look up. One
 ``bcftools query --targets-file`` over dbSNP then writes the records at those positions
 per contig. Pass 2 walks the contigs in canonical order (1..22, X, Y), joins each
-contig's records to its rows, de-duplicates and writes the output. Scratch files live
-in ``out_dir/.work``, which is removed when the munge ends.
+contig's records to its rows, de-duplicates, sorts them by ``Position`` (stable) and
+writes the output; the plain table is then BGZF-compressed and tabix-indexed
+(``standardised.tsv.gz`` + ``.tbi``) so single variants can be read without the whole
+file. Scratch files live in ``out_dir/.work``, which is removed when the munge ends.
 """
 import gzip
 import json
@@ -30,16 +32,18 @@ import click
 
 from dataregistry.api import sgc_munge_results as munge_db
 from sgc_ma.filters import info_ok, maf_ok
+from sgc_ma.indexed import bgzip_and_index, sort_by_position
 from sgc_munge import rsid, staging
+from sgc_munge.columns import OUTPUT_COLUMNS
 from sgc_munge.reference import (PADDING, Reference, align_to_reference, normalize_indel,
                                  pick_rsid, snp_id)
 from sgc_munge.rows import ColumnIndex, ParsedRow, RowError, parse_row
 
-OUTPUT_COLUMNS = ["SNP_ID", "Chromosome", "Position", "Effect_allele", "Non-effect_allele",
-                  "Beta", "SE", "P-value", "Effect_AF", "Imp_Quality", "N_CAS", "N_CON", "RSID"]
 MISMATCH_COLUMNS = ["Chromosome", "Position", "Effect_allele", "Non-effect_allele",
                     "Beta", "SE", "P-value", "Effect_AF", "Imp_Quality", "Ref_seq"]
-ENGINE = "sgc_munge 1.1 (gwas2vcf-method)"
+ENGINE = "sgc_munge 1.2 (gwas2vcf-method)"
+# tabix layout of standardised.tsv.gz (1-based columns): Chromosome, Position, one header line
+TABIX_LAYOUT = {"seq_col": 2, "pos_col": 3, "skip": 1}
 
 NA = "NA"
 _DROP_KINDS = ("chrom", "invalid", "maf", "info", "ref_mismatch", "dup")
@@ -316,12 +320,15 @@ def munge_file(in_path: str, column_mapping: dict, ref: Reference, out_dir: str,
             timings["bcftools_s"] = _seconds_since(started)
         _log_phase("bcftools", timings["bcftools_s"], n_records=n_records)
 
-        # pass 2: per contig, join the dbSNP records, de-duplicate and write
+        # pass 2: per contig, join the dbSNP records, de-duplicate, sort by Position and write
         started = time.monotonic()
-        with _open_gz_out(os.path.join(out_dir, "standardised.tsv.gz"), OUTPUT_COLUMNS) as out:
+        plain_path = os.path.join(work_dir, "standardised.tsv")
+        with open(plain_path, "w") as out:
+            _write(out, OUTPUT_COLUMNS)
             for chrom in stage.contigs():
                 # SNP_IDs begin with the contig, so dedup per contig (one contig's IDs in memory)
                 seen_ids: set[str] = set()
+                lines: list[str] = []  # this contig's output, sorted before it is written
                 hits = rsid.load_hits(os.path.join(hits_dir, f"{chrom}.tsv"))
                 n_hit_positions += len(hits)
                 for staged in stage.rows(chrom):
@@ -344,9 +351,18 @@ def munge_file(in_path: str, column_mapping: dict, ref: Reference, out_dir: str,
                     n_indel_ambiguous += staged.ambiguous
                     n_indel_norm_exhausted += reading.exhausted
                     n_with_rsid += rs_id is not None
-                    _write(out, [sid, *staged.reported, *counts_suffix, rs_id or NA])
+                    lines.append("\t".join([sid, *staged.reported, *counts_suffix, rs_id or NA]))
+                # stable, so rows at one position keep their input order
+                sort_by_position(lines, pos_col=TABIX_LAYOUT["pos_col"])
+                out.writelines(line + "\n" for line in lines)
         timings["pass2_s"] = _seconds_since(started)
         _log_phase("pass2", timings["pass2_s"], n_out=n_out, n_with_rsid=n_with_rsid)
+
+        started = time.monotonic()
+        bgzip_and_index(plain_path, os.path.join(out_dir, "standardised.tsv.gz"),
+                        seq_col=TABIX_LAYOUT["seq_col"], pos_col=TABIX_LAYOUT["pos_col"])
+        timings["index_s"] = _seconds_since(started)
+        _log_phase("index", timings["index_s"])
     finally:
         try:
             if stage is not None:
@@ -362,7 +378,8 @@ def munge_file(in_path: str, column_mapping: dict, ref: Reference, out_dir: str,
         "n_swapped": n_swapped, "n_dropped": n_dropped, "has_eaf": has_eaf,
         "has_info": has_info, "cases": cases, "controls": controls, "maf_min": maf_min,
         "info_min": info_min, "ref_version": ref_version, "engine": ENGINE,
-        "column_mapping": column_mapping, "orientation_prescan": prescan,
+        "tabix": dict(TABIX_LAYOUT), "column_mapping": column_mapping,
+        "orientation_prescan": prescan,
         "n_indel_ambiguous": n_indel_ambiguous,
         "n_indel_tie_dbsnp_resolved": n_tie_resolved, "n_indel_tie_unresolved": n_tie_unresolved,
         "n_indel_norm_exhausted": n_indel_norm_exhausted,
@@ -459,6 +476,10 @@ def _run_one(*, s3_path: str, column_mapping: dict, bucket: str, file_id: str,
                     _upload(s3, local_out, bucket, keys[field])
                 else:
                     keys[field] = None
+            # the tabix index sits beside the data under a fixed name; no DB column records it
+            tbi = os.path.join(out_dir, "standardised.tsv.gz.tbi")
+            if os.path.exists(tbi):
+                _upload(s3, tbi, bucket, f"{output_prefix}/standardised.tsv.gz.tbi")
         munge_db.update_sgc_munge_result(
             engine, file_id, status="SUCCEEDED",
             n_in=result["n_in"], n_out=result["n_out"], n_with_rsid=result["n_with_rsid"],
