@@ -83,13 +83,67 @@ def test_reindex_munged_sorts_and_keeps_content(tmp_path):
     assert [r[0] for r in indexed.fetch_region(data, tbi, "1", 100, 100)] == ["1:100:d", "1:100:b"]
 
 
-def test_reindex_munged_rejects_non_contiguous_contig(tmp_path):
-    src = write_munged(str(tmp_path / "src.tsv.gz"),
-                       _munged_rows([("1", 5, "a"), ("2", 1, "b"), ("1", 9, "c")]))
-    with pytest.raises(ValueError, match=r"'1'"):
-        MOD.reindex_munged(src, str(tmp_path / "out"))
-    # neither the data, the index nor the plain scratch file is left behind
-    assert not os.path.exists(tmp_path / "out") or os.listdir(tmp_path / "out") == []
+# contigs interleaved (as sgc_munge 1.0 wrote them), positions shuffled; contig 3 has two rows at
+# position 40 (tags b, i), and b comes first in the file
+UNGROUPED = [("5", 90, "a"), ("3", 40, "b"), ("X", 7, "c"), ("3", 20, "d"), ("1", 500, "e"),
+             ("5", 30, "f"), ("10", 8, "g"), ("2", 60, "h"), ("3", 40, "i")]
+RANK_ORDER = ["1", "2", "3", "5", "10", "X"]
+
+
+def test_reindex_munged_handles_ungrouped_input(tmp_path):
+    src = write_munged(str(tmp_path / "src.tsv.gz"), _munged_rows(UNGROUPED))
+    data, tbi = MOD.reindex_munged(src, str(tmp_path / "out"))
+
+    before, after = _read_gz(src), _read_gz(data)
+    assert after[0] == before[0] == "\t".join(OUTPUT_COLUMNS)          # header byte-identical
+    rows = [line.split("\t") for line in after[1:]]
+    assert len(rows) == len(UNGROUPED)
+    contigs = [r[1] for r in rows]
+    assert [c for i, c in enumerate(contigs) if i == 0 or c != contigs[i - 1]] == RANK_ORDER  # grouped, in rank order
+    for contig in RANK_ORDER:
+        positions = [int(r[2]) for r in rows if r[1] == contig]
+        assert positions == sorted(positions)                           # non-decreasing within the contig
+    ids = [r[0] for r in rows]
+    assert ids.index("3:40:b") < ids.index("3:40:i")                    # equal positions keep file order
+    assert sorted(after[1:]) == sorted(before[1:])                      # same rows, nothing else
+    assert MOD.sorted_content_md5(src) == MOD.sorted_content_md5(data) == _oracle_md5(src)
+    # a contig that was interleaved is found through the index
+    assert [r[0] for r in indexed.fetch_region(data, tbi, "3", 40, 40)] == ["3:40:b", "3:40:i"]
+    assert [r[0] for r in indexed.fetch_region(data, tbi, "5", 1, 1000)] == ["5:30:f", "5:90:a"]
+    assert sorted(os.listdir(tmp_path / "out")) == ["standardised.tsv.gz", "standardised.tsv.gz.tbi"]
+
+
+def test_reindex_munged_grouped_input_output_unchanged(tmp_path):
+    # grouped, canonical contig order: the output is the old per-contig result, byte for byte
+    spec = [("1", 300, "a"), ("1", 100, "d"), ("1", 200, "c"), ("1", 100, "b"), ("2", 50, "e"),
+            ("2", 10, "f"), ("10", 7, "g"), ("10", 3, "h"), ("22", 9, "i"), ("X", 5, "j"), ("X", 5, "k")]
+    src = write_munged(str(tmp_path / "src.tsv.gz"), _munged_rows(spec))
+    data, _ = MOD.reindex_munged(src, str(tmp_path / "out"))
+
+    with gzip.open(src, "rb") as fh:
+        header, *lines = fh.read().splitlines(keepends=True)
+    by_contig = {}                                                      # contigs in file order
+    for line in lines:
+        by_contig.setdefault(line.split(b"\t")[1], []).append(line)
+    expected = header + b"".join(line for rows in by_contig.values()
+                                 for line in sorted(rows, key=lambda r: int(r.split(b"\t")[2])))
+    assert list(by_contig) == [b"1", b"2", b"10", b"22", b"X"]
+    with gzip.open(data, "rb") as fh:
+        assert fh.read() == expected
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_reindex_munged_leaves_no_temp_files(tmp_path, monkeypatch, fail):
+    src = write_munged(str(tmp_path / "src.tsv.gz"), _munged_rows(UNGROUPED))
+    out = tmp_path / "out"
+    if fail:
+        monkeypatch.setattr(indexed, "bgzip_and_index", MagicMock(side_effect=RuntimeError("boom")))
+        with pytest.raises(RuntimeError, match="boom"):
+            MOD.reindex_munged(src, str(out))
+        assert os.listdir(out) == []
+    else:
+        MOD.reindex_munged(src, str(out))
+        assert sorted(os.listdir(out)) == ["standardised.tsv.gz", "standardised.tsv.gz.tbi"]
 
 
 def test_reindex_munged_rejects_a_file_without_chromosome_and_position_columns(tmp_path):
@@ -566,7 +620,7 @@ def test_main_execute_reads_munge_json_before_overwriting_anything(qa):
 
 
 def test_main_execute_stops_at_the_first_failure_and_does_not_touch_metal(qa, monkeypatch):
-    monkeypatch.setattr(MOD, "reindex_munged", MagicMock(side_effect=ValueError("contig '1' reappears")))
+    monkeypatch.setattr(MOD, "reindex_munged", MagicMock(side_effect=ValueError("unexpected header")))
     result = qa.invoke("--execute", "--work-dir", str(qa.work_dir))
     assert result.exit_code != 0 and isinstance(result.exception, ValueError)
     qa.s3.upload_file.assert_not_called()

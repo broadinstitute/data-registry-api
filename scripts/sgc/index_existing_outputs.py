@@ -6,8 +6,10 @@ New munge and METAL runs already write indexed outputs (tabix-indexed ``standard
 the older ones without re-running any worker:
 
 * munge: each SUCCEEDED file without ``standardised.tsv.gz.tbi`` is downloaded, its rows are
-  stable-sorted by Position within each contig, rewritten as BGZF with a tabix index, and uploaded
-  over the same key. Before anything is uploaded the script proves the content is unchanged: the
+  regrouped by contig (canonical order: 1..22, X, Y, then others by name) and stable-sorted by
+  Position within each contig, rewritten as BGZF with a tabix index, and uploaded over the same key.
+  The input rows may be in any order: ``sgc_munge`` 1.0 kept input order, so its contigs are
+  interleaved. Before anything is uploaded the script proves the content is unchanged: the
   sorted-content md5 (``zcat | tail -n +2 | LC_ALL=C sort | md5sum``) of the original and of the new
   file must be equal. Only the row order and the compression framing change. munge.json gains
   ``"tabix": {"seq_col": 2, "pos_col": 3, "skip": 1}``.
@@ -21,12 +23,14 @@ Upload order matters. Each action uploads the data file, then the JSON that adve
 (``standardised.tsv.gz.tbi`` for munge, ``metal.pos.tsv.gz.tbi`` for METAL), so an action that dies
 part-way has no ``.tbi`` and is planned again by the next run.
 
-Usage (a dry run, which only reads the database and does S3 HEAD requests, is the default):
+Usage. Run it from the repo root with ``PYTHONPATH=.`` (the script imports ``sgc_ma``, ``sgc_munge``,
+``sgc_metal`` and ``dataregistry`` from the repo). A dry run, which only reads the database and does
+S3 HEAD requests, is the default:
 
     PYTHONPATH=. python scripts/sgc/index_existing_outputs.py \\
         --bucket dig-data-registry-qa --db-name dataregistry_qa
     PYTHONPATH=. python scripts/sgc/index_existing_outputs.py \\
-        --bucket dig-data-registry-qa --db-name dataregistry_qa --work-dir /big/disk --execute
+        --bucket dig-data-registry-qa --db-name dataregistry_qa --work-dir <dir> --execute
 
 ``--work-dir`` needs room for a few copies of the largest file (a METAL .tbl is about 5 GB plain).
 
@@ -48,6 +52,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from contextlib import ExitStack
 from typing import Callable
 
 import boto3
@@ -85,62 +90,53 @@ def _utf8(path: str, mode: str, opener=open):
     return opener(path, mode, encoding="utf-8", errors="surrogateescape", newline="\n")
 
 
-def _remove_quietly(path: str) -> None:
-    try:
-        os.remove(path)
-    except FileNotFoundError:
-        pass
-
-
 def reindex_munged(src_gz: str, out_dir: str) -> tuple[str, str]:
-    """Rewrite a munged file as out_dir/standardised.tsv.gz plus ``.tbi``: BGZF, indexed, with each
-    contig's rows stable-sorted by Position. Returns (data_path, tbi_path).
+    """Rewrite a munged file as out_dir/standardised.tsv.gz plus ``.tbi``: BGZF, indexed, with the
+    contigs in ``indexed.contig_rank`` order (1..22, X, Y, then any others by name) and each contig's
+    rows stable-sorted by Position. Returns (data_path, tbi_path).
 
-    The file is streamed; one contig's lines are in memory at a time. Contigs keep the order they have
-    in the file, the header line is copied unchanged and every row keeps its bytes. Raises ValueError
-    when the header does not have Chromosome and Position in columns 2 and 3, when a row is too short,
-    or when a contig reappears after another contig (the file is not grouped by contig, so sorting
-    per contig would not give a valid index)."""
+    The rows may be in any order (sgc_munge 1.0 kept the input order, so its contigs are interleaved).
+    The source is streamed once, each row going to a per-contig temp file in a private temp dir under
+    out_dir; the output is then written one contig at a time, so one contig's lines are in memory at a
+    time. Rows at one position keep their file order, the header line is copied unchanged and every
+    row keeps its bytes. The temp dir is always removed. Raises ValueError when the header does not
+    have Chromosome and Position in columns 2 and 3 or when a row is too short."""
     seq_col, pos_col = munge_worker.TABIX_LAYOUT["seq_col"], munge_worker.TABIX_LAYOUT["pos_col"]
     os.makedirs(out_dir, exist_ok=True)
     out_gz = os.path.join(out_dir, _MUNGED_NAME)
     if os.path.realpath(out_gz) == os.path.realpath(src_gz):
         raise ValueError(f"out_dir would overwrite the source file: {src_gz}")
-    plain = os.path.join(out_dir, "standardised.tsv")
+    tmp = tempfile.mkdtemp(prefix="reindex_", dir=out_dir)
     try:
-        with _utf8(src_gz, "rt", gzip.open) as fin, _utf8(plain, "w") as fout:
+        parts = {}                                                  # contig -> its plain temp file
+        with ExitStack() as open_parts, _utf8(src_gz, "rt", gzip.open) as fin:
             header = fin.readline()
             columns = header.rstrip("\r\n").split("\t")
             if columns[seq_col - 1:pos_col] != ["Chromosome", "Position"]:
                 raise ValueError(f"unexpected header (want Chromosome, Position in columns "
                                  f"{seq_col} and {pos_col}): {columns}")
-            fout.write(header if header.endswith("\n") else header + "\n")
-            seen, current, lines = set(), None, []
-
-            def flush():
-                indexed.sort_by_position(lines, pos_col=pos_col)    # stable: ties keep file order
-                fout.writelines(lines)
-                lines.clear()
-
+            writers = {}
             for n, line in enumerate(fin, start=2):
                 fields = line.split("\t", pos_col)
                 if len(fields) < pos_col:
                     raise ValueError(f"line {n}: expected at least {pos_col} tab-separated fields")
                 chrom = fields[seq_col - 1]
-                if chrom != current:
-                    if current is not None:
-                        flush()
-                    if chrom in seen:
-                        raise ValueError(f"contig {chrom!r} reappears at line {n} after contig "
-                                         f"{current!r}: the file is not grouped by contig")
-                    seen.add(chrom)
-                    current = chrom
-                lines.append(line if line.endswith("\n") else line + "\n")
-            if current is not None:
-                flush()
+                if chrom not in writers:
+                    parts[chrom] = os.path.join(tmp, f"contig_{len(parts)}.tsv")
+                    writers[chrom] = open_parts.enter_context(_utf8(parts[chrom], "w"))
+                writers[chrom].write(line if line.endswith("\n") else line + "\n")
+        plain = os.path.join(tmp, "standardised.tsv")
+        with _utf8(plain, "w") as fout:
+            fout.write(header if header.endswith("\n") else header + "\n")
+            for chrom in sorted(parts, key=indexed.contig_rank):
+                with _utf8(parts[chrom], "r") as fin:
+                    lines = fin.readlines()
+                os.remove(parts[chrom])                             # frees the disk before the next contig
+                indexed.sort_by_position(lines, pos_col=pos_col)    # stable: ties keep file order
+                fout.writelines(lines)
         tbi = indexed.bgzip_and_index(plain, out_gz, seq_col=seq_col, pos_col=pos_col)
     finally:
-        _remove_quietly(plain)                                      # kept by bgzip_and_index on failure
+        shutil.rmtree(tmp, ignore_errors=True)
     return out_gz, tbi
 
 
