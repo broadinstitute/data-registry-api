@@ -122,6 +122,7 @@ Everything is written under `sgc/ma/{phenotype}/{ancestry}/{run_id}/`:
 | File | Contents |
 | --- | --- |
 | `metal.tbl.gz` | METAL's combined results, every variant (gzip). When only some cohorts report EAF, its four frequency columns come from the frequency pass (see `freq_source`) |
+| `metal.pos.tsv.gz`, `metal.pos.tsv.gz.tbi` | `metal.tbl.gz`'s rows ordered by position, with a tabix index (see below). Used for single-variant forest-plot lookups |
 | `metal.tbl.info` | METAL's column descriptions and input file list (see below) |
 | `metal.log` | METAL's console log |
 | `metal.txt` | The METAL script that was run |
@@ -142,6 +143,9 @@ The plots, lambda and top loci use only variants present in at least 2 cohorts;
   cohort reports EAF, so they come from the main pass. `pass2_eaf_cohorts` means
   they come from the frequency pass. `none` means no cohort reports EAF, so they
   are `NA`. The matching caveat says the same.
+- `forest_index`: the name of the position-sorted, tabix-indexed results file
+  (`metal.pos.tsv.gz`). If writing it failed, the run still succeeds, with no
+  `forest_index` and a `forest_index_error` holding the error text instead.
 - `metal_runs`: `{"main": {...}, "freq": {...} or null}`, each with
   `metal_elapsed_s` and `metal_peak_rss_mb`. The RSS figure is the peak over every
   child process so far, so `freq` reports the larger of the two passes.
@@ -152,6 +156,26 @@ The plots, lambda and top loci use only variants present in at least 2 cohorts;
   marker's first occurrence. The usual cause is an indel reported in another
   form, such as `TA/T` for `AT>A`: munge normalises `SNP_ID` but keeps the
   reported alleles. When the total is above 0, a caveat reports it.
+
+### `metal.pos.tsv.gz`
+
+`metal.tbl.gz` is in MarkerName order, so a variant cannot be looked up in it
+without reading the whole file. `metal.pos.tsv.gz` holds the same rows (the final
+table, with its frequency columns as in `metal.tbl.gz`), sorted by contig and
+position, so one variant can be read through its tabix index.
+
+- Header: `Chromosome`, `Position`, then METAL's columns (`MarkerName`, `Allele1`,
+  ...). `Chromosome` and `Position` come from `MarkerName` (`chrom:pos:ref:alt`).
+- Contigs are in the order `1..22, X, Y`; rows within a contig are sorted by
+  numeric `Position`. Rows at the same position are ordered by their text.
+- BGZF-compressed, so `gzip` and `zcat` still read it. The index is
+  `metal.pos.tsv.gz.tbi`: tabix sequence column 1, position column 2, 1 header
+  line skipped (`tabix -s 1 -b 2 -e 2 -S 1`).
+- `summary.json` names the file in `forest_index`. Runs from before this file was
+  added, and runs where writing it failed (`forest_index_error`), have no
+  `forest_index` key and no `metal.pos.tsv.gz`.
+- The sort runs on disk (coreutils `sort`, scratch under the work dir), so memory
+  stays flat; METAL's table is about 5 GB uncompressed.
 
 ### `top_loci.tsv`
 

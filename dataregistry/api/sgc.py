@@ -7,7 +7,8 @@ import pandas as pd
 import io
 import smart_open
 from typing import Dict, List, Optional, Tuple
-from fastapi import BackgroundTasks, UploadFile, Body, Form, Depends, Header
+from fastapi import BackgroundTasks, UploadFile, Body, Form, Depends, Header, Query
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 from starlette.requests import Request
 from streaming_form_data import StreamingFormDataParser
@@ -18,7 +19,7 @@ import boto3
 from botocore.exceptions import ClientError
 from sqlalchemy.exc import IntegrityError
 
-from dataregistry.api import file_utils, s3, query
+from dataregistry.api import file_utils, s3, query, sgc_forest
 from dataregistry.api.db import DataRegistryReadWriteDB
 from dataregistry.api.model import SGCPhenotype, SGCCohort, SGCCohortFile, SGCCasesControlsMetadata, SGCCoOccurrenceMetadata, SGCPhenotypeCaseTotals, SGCPhenotypeCaseCountsBySex, User, NewUserRequest, SGCGWASFile, SGCGWASCohort, SGCGWASValidationJob, SGCGWASPlotResult, SGCMAResult, SGCMungeResult, MAIgnoreEntry, MAIgnoreCreateRequest, SGCLiftoverJob, MARunRequest
 from dataregistry.api.api import get_current_user
@@ -2767,6 +2768,36 @@ async def get_ma_top_loci(run_id: str, user: User = Depends(get_sgc_user)):
         return []
     header = lines[0].split("\t")
     return [dict(zip(header, ln.split("\t"))) for ln in lines[1:]]
+
+
+@router.get("/sgc/forest")
+async def get_sgc_forest(variant: str, run_id: list[str] = Query(...), file_id: Optional[list[str]] = Query(None),
+                         cohorts: bool = True, format: str = "json", user: User = Depends(get_sgc_user)):
+    """One variant (chrom:pos or chrom:pos:ref:alt) across the given METAL runs and the cohort files
+    behind them, for a forest plot. `file_id` limits the cohort rows to those files; `cohorts=false`
+    reads no cohort file. `format=tsv` downloads the same rows as a TSV."""
+    if not check_review_permissions(user):
+        raise fastapi.HTTPException(status_code=403,
+            detail="You need sgc-review-data permission to view forest-plot data")
+    if format not in ("json", "tsv"):
+        raise fastapi.HTTPException(status_code=422, detail="format must be json or tsv")
+
+    io = sgc_forest.s3_forest_io(engine, QC_PLOTS_BUCKET)       # built here, not in a worker thread
+
+    def run_lookup():
+        return sgc_forest.lookup(variant_text=variant, run_ids=run_id, file_ids=file_id, cohorts=cohorts, io=io)
+    try:
+        result = await run_in_threadpool(run_lookup)
+    except sgc_forest.ForestError as e:
+        raise fastapi.HTTPException(status_code=e.status_code, detail=e.detail)
+    if format == "json":
+        return result
+    if "markers" in result:
+        raise fastapi.HTTPException(status_code=422,
+            detail=f"several variants at this position: {', '.join(result['markers'])}; add ref:alt")
+    return fastapi.responses.Response(
+        content=sgc_forest.to_tsv(result), media_type="text/tab-separated-values",
+        headers={"Content-Disposition": f'attachment; filename="{sgc_forest.tsv_filename(result)}"'})
 
 
 @router.post("/sgc/ma/run")

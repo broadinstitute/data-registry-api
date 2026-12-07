@@ -75,6 +75,28 @@ def test_run_one_uploads_mismatch_sidecar(monkeypatch):
     assert len(s3.upload_file.call_args_list) == 3
 
 
+def test_run_one_uploads_tabix_index(monkeypatch):
+    def fake_munge(in_path, cm, ref, out_dir, **kw):
+        os.makedirs(out_dir, exist_ok=True)
+        for n in ("standardised.tsv.gz", "standardised.tsv.gz.tbi", "munge.json"):
+            Path(out_dir, n).write_bytes(b"x")
+        return {"n_in": 1, "n_out": 1, "n_with_rsid": 0, "n_swapped": 0, "n_dropped": {},
+                "has_eaf": False, "has_info": False, "engine": munge.ENGINE, "ref_version": "v"}
+    calls, s3 = _setup(monkeypatch, fake_munge)
+    _run_one()
+    uploaded = {c.args[2] for c in s3.upload_file.call_args_list}
+    assert uploaded == {PREFIX + "/standardised.tsv.gz", PREFIX + "/standardised.tsv.gz.tbi",
+                        PREFIX + "/munge.json"}
+    types = {c.args[2]: c.kwargs["ExtraArgs"]["ContentType"] for c in s3.upload_file.call_args_list}
+    assert types[PREFIX + "/standardised.tsv.gz.tbi"] != "application/json"
+    # the index has no DB column: the final update carries exactly the keys it always did
+    final = calls[-1]
+    assert set(final) == {"status", "n_in", "n_out", "n_with_rsid", "n_swapped", "n_dropped",
+                          "has_eaf", "has_info", "maf_min", "info_min", "ref_version", "engine",
+                          "standardised_s3_key", "munge_json_s3_key", "ref_mismatch_s3_key"}
+    assert final["standardised_s3_key"] == PREFIX + "/standardised.tsv.gz"
+
+
 def test_run_one_failure_marks_failed_and_reraises(monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("boom")

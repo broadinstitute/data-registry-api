@@ -1,3 +1,4 @@
+import gzip
 import json
 import os
 import random
@@ -5,6 +6,7 @@ import random
 import pandas as pd
 import pytest
 
+from sgc_ma import indexed
 from sgc_munge import munge, staging
 from sgc_munge.munge import ENGINE, MISMATCH_COLUMNS, OUTPUT_COLUMNS, munge_file
 from sgc_munge.reference import Reference, normalize_indel
@@ -45,7 +47,7 @@ def test_munge_file_scenario(tmp_path):
     assert res["rsid_lookup"] == {"n_targets": 7, "n_hit_positions": 5,
                                   "bcftools": res["rsid_lookup"]["bcftools"]}
     assert res["rsid_lookup"]["bcftools"].startswith("bcftools 1.")
-    assert set(res["timings"]) == {"pass1_s", "sort_s", "bcftools_s", "pass2_s"}
+    assert set(res["timings"]) == {"pass1_s", "sort_s", "bcftools_s", "pass2_s", "index_s"}
     assert all(t >= 0 for t in res["timings"].values())
     by = out.set_index("SNP_ID")
     assert sorted(by.index) == sorted(["1:120:A:G", "1:150:T:A", "1:200:A:T", "1:160:C:CA",
@@ -139,7 +141,56 @@ def test_munge_file_writes_numeric_fields_as_reported(tmp_path):
 def test_munge_file_output_grouped_by_contig_in_canonical_order(tmp_path):
     rows = [SCENARIO["chrX"], SCENARIO["snv_swapped"], SCENARIO["snv_fwd"]]
     _, out = _run(tmp_path, write_gwas(tmp_path, rows))
-    assert out["SNP_ID"].tolist() == ["1:150:T:A", "1:120:A:G", "X:50:G:T"]
+    assert out["SNP_ID"].tolist() == ["1:120:A:G", "1:150:T:A", "X:50:G:T"]
+
+
+def test_munge_file_output_is_position_sorted_within_contig(tmp_path):
+    seqs = {"2": "".join(random.Random(2).choice("ACGT") for _ in range(120)),
+            "1": "".join(random.Random(1).choice("ACGT") for _ in range(120))}
+
+    def snv(chrom, pos):
+        base = seqs[chrom][pos - 1]
+        return _gwas_row(chrom, pos, base, "ACGT".replace(base, "")[0])
+    # contig 2 first, positions shuffled within each contig
+    rows = [snv("2", 90), snv("2", 10), snv("1", 100), snv("2", 50), snv("1", 5), snv("1", 60)]
+    fasta = write_fasta(tmp_path, seqs)
+    _, out = _run(tmp_path, write_gwas(tmp_path, rows), fasta=fasta)
+    assert out["Chromosome"].tolist() == ["1", "1", "1", "2", "2", "2"]
+    assert out["Position"].astype(int).tolist() == [5, 60, 100, 10, 50, 90]
+
+
+def test_munge_file_equal_positions_keep_input_order(tmp_path):
+    # two alternate alleles at 1:300 (reference A); C sorts before G, so a sort on
+    # anything but Position would reorder them
+    rows = [_gwas_row("1", 300, "A", "G"), _gwas_row("1", 300, "A", "C")]
+    _, out = _run(tmp_path, write_gwas(tmp_path, rows))
+    assert out["SNP_ID"].tolist() == ["1:300:A:G", "1:300:A:C"]
+
+
+def test_munge_file_output_is_tabix_indexed(tmp_path):
+    _, out = _run(tmp_path, write_gwas(tmp_path, SCENARIO_ROWS))
+    path = str(tmp_path / "out/standardised.tsv.gz")
+    assert os.path.exists(path + ".tbi")
+    with gzip.open(path, "rt") as fh:  # BGZF is still readable as plain gzip, header first
+        assert fh.readline().rstrip("\n").split("\t") == OUTPUT_COLUMNS
+
+    def snp_ids(chrom, pos):
+        return [r[0] for r in indexed.fetch_region(path, path + ".tbi", chrom, pos, pos)]
+    assert snp_ids("1", 120) == ["1:120:A:G"]
+    assert snp_ids("X", 50) == ["X:50:G:T"]
+    # the index is on the Position column: this indel is reported at 105 but normalised to 1:101
+    assert snp_ids("1", 105) == ["1:101:G:GA"]
+    assert snp_ids("1", 101) == []
+    assert indexed.fetch_region(path, path + ".tbi", "1", 1, 400) == [
+        r.tolist() for r in out[out["Chromosome"] == "1"].to_numpy()]
+
+
+def test_munge_file_records_tabix_layout_and_engine(tmp_path):
+    res, _ = _run(tmp_path, write_gwas(tmp_path, SCENARIO_ROWS))
+    assert res["tabix"] == {"seq_col": 2, "pos_col": 3, "skip": 1} == munge.TABIX_LAYOUT
+    assert res["engine"] == ENGINE == "sgc_munge 1.2 (gwas2vcf-method)"
+    assert "index_s" in res["timings"] and res["timings"]["index_s"] >= 0
+    assert json.loads((tmp_path / "out/munge.json").read_text())["tabix"] == res["tabix"]
 
 
 def test_munge_file_shuffled_input_same_rows_and_dup_count(tmp_path):
@@ -183,7 +234,8 @@ def test_munge_file_contig_absent_from_dbsnp_gets_NA_rsid(tmp_path):
 def test_munge_file_cleans_up_work_dir(tmp_path):
     _run(tmp_path, write_gwas(tmp_path, SCENARIO_ROWS))
     assert sorted(os.listdir(tmp_path / "out")) == ["munge.json", "ref_mismatch.tsv.gz",
-                                                     "standardised.tsv.gz"]
+                                                     "standardised.tsv.gz",
+                                                     "standardised.tsv.gz.tbi"]
 
 
 def test_munge_file_removes_work_dir_when_bcftools_fails(tmp_path, monkeypatch):
@@ -422,7 +474,8 @@ def test_same_variants_coded_effect_alt_or_effect_ref_get_identical_ids(tmp_path
     rng = random.Random(7)
     seq = _repeat_rich_contig(rng, 60_000)
     truth = _truth_variants(rng, seq, 1500)
-    expected = [_left_normalised_id(seq, *t) for t in truth]
+    truth_by_pos = sorted(truth)  # positions are unique; the output is sorted by reported Position
+    expected = [_left_normalised_id(seq, *t) for t in truth_by_pos]
     fasta = write_fasta(tmp_path, {"1": seq})
     res_a, a = _munge_oriented(tmp_path, "effect_alt", fasta, None,
                                [_gwas_row("1", p, r, x) for p, r, x in truth])
@@ -433,8 +486,8 @@ def test_same_variants_coded_effect_alt_or_effect_ref_get_identical_ids(tmp_path
     assert res_a["n_indel_ambiguous"] == res_b["n_indel_ambiguous"] > 100
     assert res_a["n_out"] == res_b["n_out"] == len(truth)
     assert a["SNP_ID"].tolist() == b["SNP_ID"].tolist() == expected
-    assert b["Effect_allele"].tolist() == [r for _, r, _ in truth]       # as reported
-    assert b["Non-effect_allele"].tolist() == [x for _, _, x in truth]
+    assert b["Effect_allele"].tolist() == [r for _, r, _ in truth_by_pos]       # as reported
+    assert b["Non-effect_allele"].tolist() == [x for _, _, x in truth_by_pos]
 
 
 def test_minor_allele_coded_file_gets_truth_ids_when_dbsnp_knows_the_indels(tmp_path):
@@ -444,7 +497,8 @@ def test_minor_allele_coded_file_gets_truth_ids_when_dbsnp_knows_the_indels(tmp_
     rng = random.Random(7)
     seq = _repeat_rich_contig(rng, 60_000)
     truth = _truth_variants(rng, seq, 1500)
-    expected = [_left_normalised_id(seq, *t) for t in truth]
+    truth_by_pos = sorted(truth)  # positions are unique; the output is sorted by reported Position
+    expected = [_left_normalised_id(seq, *t) for t in truth_by_pos]
     flip = [rng.random() < 0.12 for _ in truth]
     rows = [_gwas_row("1", p, x if f else r, r if f else x) for (p, r, x), f in zip(truth, flip)]
     records = sorted({(int(e.split(":")[1]), e.split(":")[2], e.split(":")[3])

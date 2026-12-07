@@ -6,6 +6,7 @@ scipy>=1.11.0
 matplotlib>=3.8.0
 sqlalchemy>=2.0.0
 pymysql>=1.1.0
+pysam==0.24.1
 # Pulled in transitively by dataregistry.api.query -> .model (imported by the
 # worker to write results). Pinned to match the main API's requirements.txt so
 # the dataregistry code imports identically to production (model.py uses

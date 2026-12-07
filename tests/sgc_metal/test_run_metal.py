@@ -1,5 +1,6 @@
 import gzip
 import json
+import logging
 import os
 import re
 import signal
@@ -11,7 +12,9 @@ from unittest.mock import MagicMock
 import pytest
 from click.testing import CliRunner
 
+from sgc_ma import indexed
 from sgc_metal import run_metal
+from sgc_metal.pos_index import POS_COLUMNS
 from sgc_metal.summarize import CAVEAT_FREQ_NONE, CAVEAT_FREQ_PASS1, CAVEAT_FREQ_PASS2
 from sgc_metal.tbl import TBL_COLUMNS
 from tests.sgc_metal.fixtures import write_munged
@@ -98,9 +101,50 @@ def test_meta_analyze_happy(tmp_path, monkeypatch):
     assert gzip.open(tmp_path / "o/metal.tbl.gz", "rt").readline().startswith("MarkerName")
     assert (tmp_path / "o/metal.tbl.info").read_text() == "info"
     assert (tmp_path / "o/metal.log").read_text() == "ok"
+    assert s["forest_index"] == "metal.pos.tsv.gz" and "forest_index_error" not in s
+    pos_rows = [ln.split("\t") for ln in gzip.open(tmp_path / "o/metal.pos.tsv.gz", "rt").read().splitlines()]
+    assert pos_rows[0] == POS_COLUMNS and [r[2] for r in pos_rows[1:]] == [r[0] for r in ROWS]
+    assert indexed.fetch_region(str(tmp_path / "o/metal.pos.tsv.gz"), str(tmp_path / "o/metal.pos.tsv.gz.tbi"),
+                                "2", 100, 100)[0][:3] == ["2", "100", "2:100:A:G"]
+    assert not list((tmp_path / "w").glob("*pos*"))  # the sort's scratch files are gone
     assert json.loads((tmp_path / "o/summary.json").read_text()) == s
     tsv = (tmp_path / "o/summary.tsv").read_text().splitlines()
     assert tsv[0].split("\t")[0] == "dataset" and len(tsv) == 3
+
+
+def _failing_pos_index(error):
+    """A write_pos_index that leaves partial outputs behind, then fails."""
+    def fail(tbl, out_dir, tmp_dir):
+        Path(out_dir, "metal.pos.tsv.gz").write_bytes(b"partial")
+        Path(out_dir, "metal.pos.tsv.gz.tbi").write_bytes(b"partial")
+        raise error
+    return fail
+
+
+@pytest.mark.parametrize("error, text", [
+    (RuntimeError("sort failed (exit 2): No space left on device"), "sort failed (exit 2): No space left on device"),
+    (ValueError("unparseable MarkerName 'x' (want chrom:pos:ref:alt)"), "unparseable MarkerName 'x' (want chrom:pos:ref:alt)"),
+    (OSError(), "OSError"),                                     # no message: the type still says what happened
+])
+def test_meta_analyze_survives_a_failing_forest_index(tmp_path, monkeypatch, caplog, error, text):
+    scripts = []
+    monkeypatch.setattr(run_metal, "run_metal_script", _fake_run(scripts))
+    monkeypatch.setattr(run_metal, "write_pos_index", _failing_pos_index(error))
+    monkeypatch.setattr(run_metal.logger, "disabled", False)    # migrations/env.py's fileConfig() disables existing loggers
+    cohorts = [_cohort("A", "f1"), _cohort("B", "f2")]
+    with caplog.at_level(logging.WARNING, logger=run_metal.logger.name):
+        s = _analyze(tmp_path, cohorts, lambda co, p: _write_munged(p, 3))
+    out = tmp_path / "o"
+    assert "forest_index" not in s and s["forest_index_error"] == text
+    assert not (out / "metal.pos.tsv.gz").exists() and not (out / "metal.pos.tsv.gz.tbi").exists()   # no partial files
+    assert [r.levelname for r in caplog.records if r.name == run_metal.logger.name] == ["WARNING"]
+    assert text in caplog.text
+    assert s["n_cohorts_used"] == 2 and s["n_meta_variants"] == 3          # the run itself is intact
+    assert gzip.open(out / "metal.tbl.gz", "rt").readline().startswith("MarkerName")
+    assert (out / "metal.tbl.info").read_text() == "info"
+    on_disk = json.loads((out / "summary.json").read_text())
+    assert on_disk == s and "forest_index" not in on_disk and on_disk["forest_index_error"] == text
+    assert (out / "summary.tsv").exists() and (out / "top_loci.tsv").exists()
 
 
 def test_meta_analyze_sanitises_dataset_in_input_paths(tmp_path, monkeypatch):
@@ -493,7 +537,7 @@ def test_main_updates_status_and_uploads(monkeypatch, tmp_path):
         "summary_tsv_s3_key": f"{prefix}/summary.tsv", "top_loci_s3_key": f"{prefix}/top_loci.tsv"}
 
     calls = s3.upload_file.call_args_list
-    assert len(calls) == len(run_metal.UPLOAD_NAMES) == 13
+    assert len(calls) == len(run_metal.UPLOAD_NAMES) == 15
     ct = {c.args[2]: c.kwargs["ExtraArgs"]["ContentType"] for c in calls}
     assert set(ct) == {f"{prefix}/{n}" for n in run_metal.UPLOAD_NAMES}
     assert all(c.args[1] == "bkt" for c in calls)
@@ -501,6 +545,8 @@ def test_main_updates_status_and_uploads(monkeypatch, tmp_path):
     assert ct[f"{prefix}/metal.txt"] == "text/plain"
     assert ct[f"{prefix}/metal.tbl.info"] == "text/plain"
     assert ct[f"{prefix}/metal.tbl.gz"] == "application/gzip"
+    assert ct[f"{prefix}/metal.pos.tsv.gz"] == "application/gzip"
+    assert ct[f"{prefix}/metal.pos.tsv.gz.tbi"] == "application/octet-stream"
     assert ct[f"{prefix}/metal_freq.tbl.gz"] == "application/gzip"
     assert ct[f"{prefix}/metal_freq.tbl.info"] == "text/plain"
     assert ct[f"{prefix}/metal_freq.log"] == "text/plain" and ct[f"{prefix}/metal_freq.txt"] == "text/plain"

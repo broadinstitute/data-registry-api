@@ -75,6 +75,7 @@ Options:
 
 ```
 s3://<bucket>/sgc/munge/{file_id}/standardised.tsv.gz
+s3://<bucket>/sgc/munge/{file_id}/standardised.tsv.gz.tbi
 s3://<bucket>/sgc/munge/{file_id}/munge.json
 s3://<bucket>/sgc/munge/{file_id}/ref_mismatch.tsv.gz   # only when non-empty
 ```
@@ -82,8 +83,14 @@ s3://<bucket>/sgc/munge/{file_id}/ref_mismatch.tsv.gz   # only when non-empty
 `ref_mismatch.tsv.gz` exists only when at least one row matched neither allele to the reference; the
 DB row's `ref_mismatch_s3_key` is NULL otherwise.
 
-Rows in `standardised.tsv.gz` are grouped by contig in the order `1..22, X, Y` and keep the input
-order within a contig; `ref_mismatch.tsv.gz` keeps the input order.
+`standardised.tsv.gz` is BGZF (readable by any gzip reader) with a tabix index beside it at
+`standardised.tsv.gz.tbi`, so a single variant can be read without downloading the file. Rows are
+grouped by contig in the order `1..22, X, Y` and sorted by `Position` within a contig (a stable sort:
+rows at one position keep their input order). The index covers column 2 (`Chromosome`) and column 3
+(`Position`, 1-based) and skips the one header line; `munge.json` records this as
+`"tabix": {"seq_col": 2, "pos_col": 3, "skip": 1}`. The `.tbi` has no DB column: its key is always
+`<standardised key>.tbi`. Files munged by `sgc_munge` 1.1 or earlier are plain gzip in input order with
+no index, until they are re-munged (`--force`). `ref_mismatch.tsv.gz` keeps the input order.
 
 A file fails (status FAILED, exit 2, nothing uploaded) when its column mapping is unusable or when, over at
 least 1000 pre-scanned SNVs, fewer than 95% have one allele equal to the GRCh38 base ("reference match rate
@@ -97,7 +104,8 @@ and collects the positions to look up (both readings of an ambiguous indel when 
 tie). Those positions are sorted and de-duplicated, and one `bcftools query --targets-file` streams
 the dbSNP VCF once, writing the records found at them to one file per contig. Pass 2 then takes the
 contigs one at a time: it loads that contig's records, joins them to its staged rows by position and
-alleles (`pick_rsid` in `reference.py`), drops duplicate `SNP_ID`s and writes the output. Only rows on
+alleles (`pick_rsid` in `reference.py`), drops duplicate `SNP_ID`s, sorts the contig by `Position` and writes
+it (one contig is held in memory at a time). Only rows on
 contigs listed in the dbSNP header are looked up; the others get `RSID` `NA`. The staged rows and
 dbSNP records live in `.work/` next to the outputs and are removed when the munge ends (also on
 failure). With a dbSNP VCF configured (as the worker always has), a missing `bcftools` fails the file
@@ -139,7 +147,8 @@ Orientation and indels:
 - `rsid_lookup` -- `n_targets` (unique positions sent to bcftools), `n_hit_positions` (positions
   with a dbSNP record), `bcftools` (version line of the bcftools used; `null` without dbSNP).
 - `timings` -- seconds per phase: `pass1_s` (header, orientation pre-scan and pass 1), `sort_s`
-  (sorting the targets), `bcftools_s` (the dbSNP query; 0 when there are no targets) and `pass2_s`.
+  (sorting the targets), `bcftools_s` (the dbSNP query; 0 when there are no targets), `pass2_s`
+  (join, de-duplicate, sort) and `index_s` (BGZF compression and the tabix index).
   The same phases are logged to stderr (`[munge] <phase>: ...`) as they finish.
 
 ## Development

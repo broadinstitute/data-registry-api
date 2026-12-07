@@ -102,12 +102,13 @@ def iter_tbl(path: str) -> Iterator[TblRow]:
             )
 
 
-def allele1_is_alt(r: TblRow) -> Optional[bool]:
-    """Whether METAL's Allele1 is the marker's ALT (True), its REF (False), or unknown (None).
-    METAL sorts each marker's alleles, so Allele1 is REF for about half of the SNPs. Munge keeps
-    reported allele strings and normalises only SNP_ID, so an indel may be reported in another
+def effect_is_alt(effect: str, other: str, ref: str, alt: str) -> Optional[bool]:
+    """Whether the effect allele (`effect`, with `other` the non-effect allele) is the marker's ALT
+    (True), its REF (False), or unknown (None). METAL sorts each marker's alleles, so Allele1 is REF
+    for about half of the SNPs, and a cohort can report either allele as its effect allele. Munge
+    keeps reported allele strings and normalises only SNP_ID, so an indel may be reported in another
     form (TA/T for AT>A): then the longer reported allele stands for the longer of (ref, alt)."""
-    a1, a2, ref, alt = r.allele1.upper(), r.allele2.upper(), r.ref.upper(), r.alt.upper()
+    a1, a2, ref, alt = effect.upper(), other.upper(), ref.upper(), alt.upper()
     if a1 == alt:
         return True
     if a1 == ref:
@@ -116,6 +117,11 @@ def allele1_is_alt(r: TblRow) -> Optional[bool]:
         return None
     a1_longer, alt_longer = len(a1) > len(a2), len(alt) > len(ref)
     return a1_longer == alt_longer
+
+
+def allele1_is_alt(r: TblRow) -> Optional[bool]:
+    """Whether METAL's Allele1 is the marker's ALT (True), its REF (False), or unknown (None)."""
+    return effect_is_alt(r.allele1, r.allele2, r.ref, r.alt)
 
 
 def row_to_locus(r: TblRow) -> dict:
