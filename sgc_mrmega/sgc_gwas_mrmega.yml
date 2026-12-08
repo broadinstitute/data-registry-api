@@ -1,0 +1,134 @@
+AWSTemplateFormatVersion: 2010-09-09
+Description: QA-only Batch job definition for the SGC MR-MEGA test-run worker (reuses the QC compute env / queue)
+
+# QA-only test stack. It adds an ECR repo, a log group, a job role and a Batch job
+# definition, and nothing else. It uses the existing QC queue (sgc-gwas-qc-plots-queue)
+# and creates no compute environment or queue; jobs are submitted by
+# sgc_mrmega/submit_mrmega_test.py.
+#
+# The job role can reach only the QA bucket: read on sgc/munge/ (the inputs) and
+# sgc/mrmega-test/, write on sgc/mrmega-test/ only. No prod bucket, no Secrets Manager
+# (the worker has no database access).
+#
+# Deleting the stack removes everything except a non-empty ECR repository, which
+# CloudFormation cannot delete; remove it with `aws ecr delete-repository --force`.
+
+Parameters:
+  # A job is never retried and has a hard timeout, so these four cap what one run can cost.
+  # The defaults are Fargate's largest task (16 vCPU allows up to 120 GiB = 122880 MiB).
+  VCpus:
+    Type: String
+    Default: '16'
+    Description: vCPUs for the job (a Fargate size; MR-MEGA itself is single-threaded)
+  MemoryMiB:
+    Type: String
+    Default: '122880'
+    Description: Memory in MiB; it must be valid for the vCPU count
+  EphemeralGiB:
+    Type: Number
+    Default: 150
+    Description: Ephemeral storage in GiB (Fargate allows 21-200)
+  TimeoutSeconds:
+    Type: Number
+    Default: 43200
+    Description: Attempt timeout in seconds (12 h)
+
+Resources:
+  MrMegaEcrRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: sgc-gwas-mrmega-repo
+
+  MrMegaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/batch/sgc-gwas-mrmega
+      RetentionInDays: 30
+
+  MrMegaJobRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ['ecs-tasks.amazonaws.com']
+            Action: ['sts:AssumeRole']
+      Path: '/'
+      Policies:
+        # Reads the munged inputs and the manifest; writes the results, logs and summary
+        # under the test prefix. The worker also deletes its own raw checkpoint and
+        # aborts multipart uploads it started, so those two actions are on the test
+        # prefix too. Nothing else in any bucket is writable.
+        - PolicyName: 'QaMrMegaTestS3Access'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['s3:GetObject']
+                Resource:
+                  - 'arn:aws:s3:::dig-data-registry-qa/sgc/munge/*'
+                  - 'arn:aws:s3:::dig-data-registry-qa/sgc/mrmega-test/*'
+              - Effect: Allow
+                Action: ['s3:PutObject', 's3:DeleteObject', 's3:AbortMultipartUpload']
+                Resource:
+                  - 'arn:aws:s3:::dig-data-registry-qa/sgc/mrmega-test/*'
+        - PolicyName: 'ECRAndLogs'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - 'ecr:GetAuthorizationToken'
+                  - 'ecr:BatchCheckLayerAvailability'
+                  - 'ecr:GetDownloadUrlForLayer'
+                  - 'ecr:BatchGetImage'
+                  - 'logs:CreateLogStream'
+                  - 'logs:PutLogEvents'
+                Resource: '*'
+
+  MrMegaJobDefinition:
+    Type: AWS::Batch::JobDefinition
+    Properties:
+      Type: 'container'
+      JobDefinitionName: 'sgc-gwas-mrmega-job'
+      PlatformCapabilities: ['FARGATE']
+      PropagateTags: true
+      # One attempt, never retried: a failed or reclaimed run is resubmitted by hand,
+      # so the timeout alone bounds what a run can cost.
+      Timeout:
+        AttemptDurationSeconds: !Ref TimeoutSeconds
+      RetryStrategy:
+        Attempts: 1
+      ContainerProperties:
+        Image: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/sgc-gwas-mrmega-repo'
+        # Image ENTRYPOINT is ["python", "-m", "sgc_mrmega.run_mrmega"]; the submitter
+        # passes the Batch parameters `manifest` and `out-prefix`.
+        Command:
+          - '--manifest'
+          - 'Ref::manifest'
+          - '--out-prefix'
+          - 'Ref::out-prefix'
+        JobRoleArn: !GetAtt MrMegaJobRole.Arn
+        ExecutionRoleArn: !GetAtt MrMegaJobRole.Arn
+        ResourceRequirements:
+          - Type: 'VCPU'
+            Value: !Ref VCpus
+          - Type: 'MEMORY'
+            Value: !Ref MemoryMiB
+        EphemeralStorage:
+          SizeInGiB: !Ref EphemeralGiB
+        NetworkConfiguration:
+          AssignPublicIp: 'ENABLED'
+        FargatePlatformConfiguration:
+          PlatformVersion: 'LATEST'
+        LogConfiguration:
+          LogDriver: awslogs
+          Options:
+            awslogs-group: /aws/batch/sgc-gwas-mrmega
+            awslogs-region: !Ref AWS::Region
+            awslogs-stream-prefix: mrmega
+        Environment:
+          - Name: AWS_DEFAULT_REGION
+            Value: us-east-1
