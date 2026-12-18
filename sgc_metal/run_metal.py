@@ -12,6 +12,10 @@ Work layout (work_dir):
     <prefix>1.tbl, <prefix>1.tbl.info METAL outputs (relative OUTFILE, cwd=work_dir)
     freq/                             frequency pass (mixed EAF only): metal.txt, metal.log,
                                       <prefix>freq_1.tbl[.info]; PROCESS ../work/...
+    overlap/                          sample-overlap sensitivity pass (OVERLAP_ENV only; runs after the main
+                                      pass, before any input is deleted): metal.txt, metal.log,
+                                      <prefix>overlap_1.tbl[.info]; PROCESS ../work/... (the raw .tbl is
+                                      deleted once kept as metal_overlap.tbl.gz and compared)
     metal_final.tbl                   pass-1 table with the frequency columns replaced (the raw
                                       pass-1/pass-2 tables are deleted once it is written)
     pos_index_*/                      scratch for metal.pos.tsv.gz (sorted on disk), deleted afterwards
@@ -46,8 +50,10 @@ import click
 import pandas as pd
 
 from sgc_ma import select as sel
+from sgc_metal.overlap import OVERLAP_TBL_COLUMNS, compare_with_main, parse_overlap_log
 from sgc_metal.pos_index import FOREST_INDEX_NAME, write_pos_index
-from sgc_metal.script import outfile_prefix, render_script, sanitise, tbl_path
+from sgc_metal.script import (OVERLAP_ENV, WEIGHT_RULE, cohort_weights, outfile_prefix, render_overlap_script,
+                              render_script, sanitise, tbl_path)
 from sgc_metal.summarize import (FREQ_NONE, FREQ_PASS1, FREQ_PASS2, build_caveats, build_summary,
                                  summarize_tbl)
 from sgc_metal.tbl import TBL_COLUMNS
@@ -79,15 +85,24 @@ _F1, _FSE, _FMIN, _FMAX = (TBL_COLUMNS.index(c) for c in ("Freq1", "FreqSE", "Mi
 _NA = b"NA"
 _HEADER_KEY = TBL_COLUMNS[0].encode()  # "MarkerName": the header line sorts in with the data rows
 
+# Sample-overlap sensitivity pass; only produced when OVERLAP_ENV turns it on.
+OVERLAP_NAMES = ["metal_overlap.tbl.gz", "metal_overlap.tbl.info", "metal_overlap.log", "metal_overlap.txt",
+                 "overlap_vs_main.tsv"]
+# Its results, as opposed to its log and script: removed from out_dir when the pass fails.
+_OVERLAP_RESULT_NAMES = ["metal_overlap.tbl.gz", "metal_overlap.tbl.info", "overlap_vs_main.tsv"]
+_OVERLAP_DIRECTION_COL = OVERLAP_TBL_COLUMNS.index("Direction")
+# What render_overlap_script asks of METAL; zcutoff is METAL's default (the script sets no ZCUTOFF).
+_OVERLAP_SETTINGS = {"scheme": "SAMPLESIZE", "overlap": "ON", "zcutoff": 1.0, "weight": WEIGHT_RULE}
+
 UPLOAD_NAMES = ["metal.tbl.gz", "metal.tbl.info", "metal.log", "metal.txt", "manhattan.png", "qq.png",
                 "summary.json", "summary.tsv", "top_loci.tsv",
                 # position-sorted BGZF copy of metal.tbl.gz + its tabix index (forest-plot lookups)
                 FOREST_INDEX_NAME, FOREST_INDEX_NAME + ".tbi",
                 # frequency pass; only produced when some (not all) used cohorts report EAF
-                "metal_freq.tbl.gz", "metal_freq.tbl.info", "metal_freq.log", "metal_freq.txt"]
+                "metal_freq.tbl.gz", "metal_freq.tbl.info", "metal_freq.log", "metal_freq.txt"] + OVERLAP_NAMES
 
 # Logs/scripts saved to out_dir even when METAL fails; main uploads them for a FAILED run.
-LOG_NAMES = ["metal.log", "metal.txt", "metal_freq.log", "metal_freq.txt"]
+LOG_NAMES = ["metal.log", "metal.txt", "metal_freq.log", "metal_freq.txt", "metal_overlap.log", "metal_overlap.txt"]
 
 # Keyed on the last extension only: "metal.tbl.info" -> ".info".
 CONTENT_TYPES = {".png": "image/png", ".json": "application/json", ".tsv": "text/tab-separated-values",
@@ -97,6 +112,16 @@ CONTENT_TYPES = {".png": "image/png", ".json": "application/json", ".tsv": "text
 
 class MetalError(RuntimeError):
     pass
+
+
+# A sensitivity-pass failure of these types is reported in its summary block and the main run stands.
+# Anything else (e.g. the SIGTERM handler's RuntimeError) fails the run.
+_OVERLAP_ERRORS = (MetalError, OSError, ValueError)
+
+
+def overlap_enabled() -> bool:
+    """True when OVERLAP_ENV is 1, true or yes (any case, surrounding spaces ignored)."""
+    return os.environ.get(OVERLAP_ENV, "").strip().lower() in ("1", "true", "yes")
 
 
 def _metal_commit() -> str | None:
@@ -162,9 +187,10 @@ def run_metal_script(script_text: str, work_dir: str) -> str:
     return log_path
 
 
-def check_metal_output(log_path: str, tbl: str, n_inputs: int) -> None:
+def check_metal_output(log_path: str, tbl: str, n_inputs: int, direction_col: int = _DIRECTION_COL) -> None:
     """Raise MetalError unless METAL used every input: no ERROR/Failed-to-open log
-    line, both .tbl and .tbl.info written, and a Direction one char per input."""
+    line, both .tbl and .tbl.info written, and a Direction one char per input.
+    direction_col is the Direction column's index (another scheme writes other columns)."""
     with open(log_path, errors="replace") as fh:
         bad = [line.rstrip("\n") for line in fh if _LOG_ERROR_RE.match(line)]
     if bad:
@@ -176,7 +202,7 @@ def check_metal_output(log_path: str, tbl: str, n_inputs: int) -> None:
         fh.readline()  # header
         first = fh.readline().rstrip("\r\n")
     if first:
-        width = len(first.split("\t")[_DIRECTION_COL])
+        width = len(first.split("\t")[direction_col])
         if width != n_inputs:
             raise MetalError(f"Direction width {width} != {n_inputs} inputs; log tail:\n{_log_tail(log_path)}")
 
@@ -327,11 +353,71 @@ def _run_frequency_pass(eaf_paths: list[str], prefix: str, work_dir: str, out_di
     return freq_tbl, metrics
 
 
+def _overlap_failed(e: Exception) -> dict:
+    error = truncate_error(str(e) or type(e).__name__)
+    logger.warning("sample-overlap sensitivity pass failed: %s", error)
+    return {"error": error}
+
+
+def _overlap_per_cohort(used: list[dict], paths: list[str], weights: list[float], by_path: dict) -> list[dict]:
+    """One entry per input, in PROCESS order: the cohort, its weight and parse_overlap_log's numbers."""
+    rows = []
+    for co, path, weight in zip(used, paths, weights):
+        if path not in by_path:
+            raise ValueError(f"the overlap pass log has no entry for input {path} (cohort {co.get('dataset')})")
+        rows.append({"dataset": co.get("dataset"), "file_id": co.get("file_id"), "weight": weight, **by_path[path]})
+    return rows
+
+
+def _run_overlap_pass(used: list[dict], process_paths: list[str], prefix: str,
+                      work_dir: str) -> tuple[dict, str | None]:
+    """The sample-overlap sensitivity pass (SCHEME SAMPLESIZE + OVERLAP ON) over the staged inputs, in
+    work_dir/overlap. Returns (block, raw .tbl) for _finish_overlap_pass. The .tbl is None when the block is
+    already final: skipped (a cohort without case and control counts; METAL not run) or an error."""
+    try:
+        weights = cohort_weights(used)
+    except ValueError as e:
+        return {"skipped": True, "reason": str(e)}, None
+    overlap_dir = os.path.join(work_dir, "overlap")
+    overlap_prefix = prefix + "overlap_"
+    overlap_tbl = tbl_path(overlap_dir, overlap_prefix)
+    paths = ["../" + p for p in process_paths]
+    try:
+        log_path, metrics = _timed_metal(render_overlap_script(paths, weights, overlap_prefix), overlap_dir)
+        check_metal_output(log_path, overlap_tbl, len(paths), direction_col=_OVERLAP_DIRECTION_COL)
+        per_cohort = _overlap_per_cohort(used, paths, weights, parse_overlap_log(log_path))
+    except _OVERLAP_ERRORS as e:
+        _remove([overlap_tbl])
+        return _overlap_failed(e), None
+    return {**_OVERLAP_SETTINGS, "per_cohort": per_cohort, "metal_run": metrics}, overlap_tbl
+
+
+def _finish_overlap_pass(block: dict, overlap_tbl: str | None, out_dir: str) -> dict:
+    """Once out_dir/top_loci.tsv exists: keep the raw sensitivity table as metal_overlap.tbl.gz/.info, compare
+    it with the main run's leads (overlap_vs_main.tsv), then delete it. Returns the finished summary block;
+    a failure returns an error block and leaves none of those three files in out_dir."""
+    if overlap_tbl is None:
+        return block
+    try:
+        _gzip_copy(overlap_tbl, os.path.join(out_dir, "metal_overlap.tbl.gz"))
+        shutil.copyfile(overlap_tbl + ".info", os.path.join(out_dir, "metal_overlap.tbl.info"))
+        stats = compare_with_main(overlap_tbl, os.path.join(out_dir, "top_loci.tsv"),
+                                  os.path.join(out_dir, "overlap_vs_main.tsv"))
+    except _OVERLAP_ERRORS as e:
+        _remove(os.path.join(out_dir, name) for name in _OVERLAP_RESULT_NAMES)
+        return _overlap_failed(e)
+    finally:
+        _remove([overlap_tbl])
+    return {**_OVERLAP_SETTINGS, "per_cohort": block["per_cohort"], **stats, "metal_run": block["metal_run"]}
+
+
 def _save_logs(work_dir: str, out_dir: str) -> None:
     """Copy whichever METAL scripts/logs exist into out_dir (LOG_NAMES)."""
     sources = {"metal.log": "metal.log", "metal.txt": "metal.txt",
                "metal_freq.log": os.path.join("freq", "metal.log"),
-               "metal_freq.txt": os.path.join("freq", "metal.txt")}
+               "metal_freq.txt": os.path.join("freq", "metal.txt"),
+               "metal_overlap.log": os.path.join("overlap", "metal.log"),
+               "metal_overlap.txt": os.path.join("overlap", "metal.txt")}
     for name, rel in sources.items():
         src = os.path.join(work_dir, rel)
         if os.path.exists(src):
@@ -387,12 +473,14 @@ def _label(phenotype: str, ancestry: str, sex: str) -> str:
 
 def meta_analyze(cohorts: list[dict], fetch_fn, work_dir: str, out_dir: str, *, phenotype: str,
                  ancestry: str, sex: str, ignored: list[dict], engine_version: str,
-                 maf_min: float = DEFAULT_MAF_MIN, info_min: float = DEFAULT_INFO_MIN) -> dict:
+                 maf_min: float = DEFAULT_MAF_MIN, info_min: float = DEFAULT_INFO_MIN,
+                 overlap_sensitivity: bool = False) -> dict:
     """Download each cohort's munged file (fetch_fn(co, local_path)), run METAL
     over the non-empty ones, and write every UPLOAD_NAMES artifact to out_dir.
     Raises MetalError when the munged inputs were filtered with other thresholds than
     maf_min/info_min, fewer than two inputs are usable, or METAL fails; METAL's scripts and
-    logs are in out_dir (LOG_NAMES) either way."""
+    logs are in out_dir (LOG_NAMES) either way. overlap_sensitivity adds the sample-overlap
+    sensitivity pass (OVERLAP_NAMES, summary["overlap_sensitivity"]); its failure does not fail the run."""
     os.makedirs(os.path.join(work_dir, "work"), exist_ok=True)
     os.makedirs(out_dir, exist_ok=True)
     _clear_outputs(out_dir)
@@ -427,6 +515,8 @@ def meta_analyze(cohorts: list[dict], fetch_fn, work_dir: str, out_dir: str, *, 
         log_path, metal_runs["main"] = _timed_metal(render_script(process_paths, prefix), work_dir)
         check_metal_output(log_path, tbl, len(process_paths))
         log_stats = parse_process_log(log_path)
+        if overlap_sensitivity:  # reads every staged input: before any of them is removed
+            overlap, overlap_tbl = _run_overlap_pass(used, process_paths, prefix, work_dir)
         if len(eaf_paths) == len(used):
             freq_source, final_tbl = FREQ_PASS1, tbl
             _remove(staged(process_paths))
@@ -454,12 +544,15 @@ def meta_analyze(cohorts: list[dict], fetch_fn, work_dir: str, out_dir: str, *, 
             for co, p in zip(used, process_paths)]
     n_allele_mismatch = sum(co["metal_n_allele_mismatch"] or 0 for co in used)
     tbl_stats = summarize_tbl(final_tbl, out_dir, _label(phenotype, ancestry, sex))
+    # compares against the top_loci.tsv summarize_tbl has just written
+    overlap_block = ({"overlap_sensitivity": _finish_overlap_pass(overlap, overlap_tbl, out_dir)}
+                     if overlap_sensitivity else {})
     summary = build_summary(cohorts=cohorts, used=used, skipped=skipped, ignored=ignored or [],
                             tbl_stats=tbl_stats, engine_version=engine_version,
                             caveats=build_caveats(freq_source=freq_source, maf_min=maf_min, info_min=info_min,
                                                   n_allele_mismatch=n_allele_mismatch),
                             extra={"freq_source": freq_source, "n_cohorts_with_eaf": len(eaf_paths),
-                                   "metal_runs": metal_runs, **forest_index})
+                                   "metal_runs": metal_runs, **forest_index, **overlap_block})
     with open(os.path.join(out_dir, "summary.json"), "w") as fh:
         json.dump(summary, fh, indent=2)
     pd.DataFrame(summary["per_cohort"]).to_csv(os.path.join(out_dir, "summary.tsv"), sep="\t", index=False)
@@ -540,7 +633,8 @@ def _main(run_id, bucket, local_out):
         with tempfile.TemporaryDirectory(prefix="metal_work_") as work_dir:
             summary = meta_analyze(cohorts, fetch_fn, work_dir, local_out, phenotype=phenotype,
                                    ancestry=ancestry, sex=sex, ignored=ignored,
-                                   engine_version=metal_version(), maf_min=maf_min, info_min=info_min)
+                                   engine_version=metal_version(), maf_min=maf_min, info_min=info_min,
+                                   overlap_sensitivity=overlap_enabled())
         _upload(s3, bucket, prefix, local_out, UPLOAD_NAMES)
         click.echo(json.dumps(summary, indent=2))
 

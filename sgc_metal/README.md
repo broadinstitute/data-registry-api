@@ -130,6 +130,7 @@ Everything is written under `sgc/ma/{phenotype}/{ancestry}/{run_id}/`:
 | `manhattan.png`, `qq.png` | Plots |
 | `summary.json`, `summary.tsv` | Run summary (counts, genomic inflation lambda, per-cohort table) |
 | `top_loci.tsv` | Lead variants of the top loci |
+| `metal_overlap.*`, `overlap_vs_main.tsv` | The sample-overlap sensitivity pass. Written only when the pass is switched on (see "Overlap sensitivity pass") |
 
 If a run fails, `metal.log`, `metal.txt`, `metal_freq.log` and `metal_freq.txt`
 are still uploaded when METAL got far enough to write them.
@@ -148,7 +149,10 @@ The plots, lambda and top loci use only variants present in at least 2 cohorts;
   `forest_index` and a `forest_index_error` holding the error text instead.
 - `metal_runs`: `{"main": {...}, "freq": {...} or null}`, each with
   `metal_elapsed_s` and `metal_peak_rss_mb`. The RSS figure is the peak over every
-  child process so far, so `freq` reports the larger of the two passes.
+  child process so far, so `freq` reports the larger of the two passes (the largest
+  of all three when the overlap sensitivity pass ran).
+- `overlap_sensitivity`: present only when the overlap sensitivity pass was switched
+  on. See "Overlap sensitivity pass".
 - `per_cohort[].n_markers_processed`: the rows METAL kept from each cohort, taken
   from its `Processed N markers` log line.
 - `per_cohort[].n_allele_mismatch`: the rows METAL dropped with
@@ -193,6 +197,175 @@ METAL prints p-values below the double-precision range (for example
 `6.41e-4346`). `pvalue_str` keeps METAL's string and `log10p` is computed exactly
 from it. Significance and lead selection use `log10p`. `pvalue` (and the plots
 and lambda) clamp such values to the smallest positive double, about `4.9e-324`.
+
+## Overlap sensitivity pass (opt-in)
+
+The main run uses `SCHEME STDERR`, which cannot account for sample overlap between
+cohorts. The overlap sensitivity pass is a second METAL run over the same staged
+inputs, in the same order, with `SCHEME SAMPLESIZE` and `OVERLAP ON`: METAL
+estimates the overlap between cohorts from their Z-scores and corrects for it. It
+is a side check. The main table, plots, top loci and database row are the same
+with or without it. With it off, a run writes none of the files below and
+`summary.json` has no `overlap_sensitivity` key.
+
+### Switching it on
+
+The pass runs only when asked for, per run, from the CLI:
+
+```bash
+SGC_MA_JOB_DEFINITION=sgc-gwas-metal-job python -m sgc_ma.submit_ma_batch \
+  --phenotype <phenotype> --ancestry <ancestry> --bucket <bucket> --db-name <db-name> \
+  --overlap-sensitivity
+```
+
+- The flag adds `SGC_METAL_OVERLAP_SENSITIVITY=1` to the job's container
+  environment. The worker runs the pass when that variable is `1`, `true` or `yes`
+  (any case).
+- The CLI refuses the flag unless `SGC_MA_JOB_DEFINITION` is `sgc-gwas-metal-job`,
+  because the old worker would ignore it. The refusal comes before any database or
+  AWS call.
+- Whenever the flag is given, with or without `--dry-run`, each listed cohort also
+  shows the weight the pass would give it, or `no case/control count`.
+- Runs launched from the UI never set it: the API submits the job without the flag.
+- The worker image is shared by QA and prod, and the pass stays off unless the flag
+  is given. Pushing the image changes nothing for a run that does not ask for it.
+- A worker image built before this change ignores the variable: the run finishes
+  with no `overlap_sensitivity` key in `summary.json` and no error. Rebuild and
+  push the image first (see "Build and push").
+
+The pass adds a second METAL run to the job (a plain `ANALYZE`, which reads each
+input once), so the job takes longer and uses more scratch disk. It runs after the
+main pass has succeeded and before any staged input is deleted, so the inputs stay
+on disk until it has finished, and its raw table stays until it has been compared
+with the top loci. The sizing under "Deploy the stack" was measured without the
+pass. The pass's own time and memory are in `overlap_sensitivity.metal_run`.
+
+### Weights
+
+Each cohort gets the weight effective N = 4 / (1/cases + 1/controls), from its
+case and control counts (the same counts `summary.json` reports per cohort),
+rounded to 2 decimals. Counts are per cohort, not per variant. If any used cohort
+lacks a positive case or control count, the pass is skipped and METAL is not run:
+cohorts are never dropped, because the inputs must match the main run's.
+
+### Files
+
+Written under the run's prefix, next to the main outputs:
+
+| File | Contents |
+| --- | --- |
+| `metal_overlap.tbl.gz` | METAL's sensitivity table, every variant (gzip) |
+| `metal_overlap.tbl.info` | METAL's column notes and input file list |
+| `metal_overlap.log` | METAL's console log; it holds the `Samples overlap for ...` lines |
+| `metal_overlap.txt` | The METAL script that was run |
+| `overlap_vs_main.tsv` | One row per row of `top_loci.tsv` (same order): the main result beside the sensitivity result |
+
+If the run fails, `metal_overlap.log` and `metal_overlap.txt` are uploaded with the
+other logs when METAL got far enough to write them.
+
+`metal_overlap.tbl.gz` has ten columns: `MarkerName`, `Allele1`, `Allele2`,
+`Weight`, `Zscore`, `N`, `P-value`, `Direction`, `Ncases`, `Ncontrols`. `Zscore` and
+`Direction` are for `Allele1`. `N` is the overlap-corrected sample size: the sum of
+the cohort weights less METAL's estimate of the overlap between each cohort and the
+cohorts before it. `Weight` is the sum of the cohort weights plus METAL's overlap
+adjustment terms (twice each of those estimates), so it is larger than the sum of
+the weights wherever the overlap estimate is above 0. The uploaded
+`metal_overlap.tbl.info`, written by METAL, describes `Weight` as "the sum of the
+individual study weights", which is not accurate in this mode. `Ncases` and
+`Ncontrols` are the per-marker sums of the cohorts' `N_CAS` and `N_CON`, as in the
+main table. There are no effect size, standard error, frequency or heterogeneity
+columns.
+
+`overlap_vs_main.tsv` has these columns: `chromosome`, `position`, `ref`, `alt`,
+`main_beta`, `main_se`, `main_zscore`, `main_pvalue`, `main_n_cohorts`,
+`orientation`, `overlap_zscore`, `overlap_pvalue`, `overlap_n`, `overlap_weight`,
+`overlap_direction`, `overlap_n_cohorts`.
+
+- The `main_*` columns and `orientation` are the lead variant's row in
+  `top_loci.tsv`. `main_zscore` is `beta / se` (`NA` when `se` is 0), and
+  `main_pvalue` is its `pvalue_str`.
+- `overlap_zscore` and `overlap_direction` are oriented to `alt`, like `beta` in
+  `top_loci.tsv`. METAL's `Zscore` and `Direction` are for `Allele1`, so when
+  `Allele1` is the reference allele the Z-score's sign is flipped, and
+  `overlap_direction` is METAL's `Direction` with `+` and `-` swapped (`0` and `?`
+  are kept). Both then describe the `alt` allele. A Z-score of zero is written
+  `0.0`.
+- Where `Allele1` cannot be matched to `ref` or `alt` (`orientation` is
+  `unresolved`), neither is oriented: both are as METAL printed them, for METAL's
+  `Allele1`, which can be read from `metal_overlap.tbl.gz`.
+- `overlap_pvalue`, `overlap_n` and `overlap_weight` are METAL's `P-value`, `N` and
+  `Weight` for that variant, and `overlap_n_cohorts` is the number of cohorts in
+  `overlap_direction` that report it.
+- A lead variant missing from the sensitivity table has `NA` in every `overlap_*`
+  column.
+
+### The `overlap_sensitivity` block in `summary.json`
+
+The block has one of three forms. The run is `SUCCEEDED` in all three, so read
+`summary.json` to see what the pass did.
+
+- Success: `scheme` (`SAMPLESIZE`), `overlap` (`ON`), `zcutoff` (`1.0`, METAL's
+  default; the script sets none), `weight` (the weight rule above), then:
+  - `per_cohort`: one entry per input, in `PROCESS` order, with `dataset`,
+    `file_id`, `weight`, and the overlap METAL estimated when it added that cohort
+    to the cohorts before it. METAL makes one estimate per bin of weight (see the
+    caveats). `n_bins` is the number of bins it estimated over, `n_null_markers`
+    the markers those estimates are based on, `rho_mean` the mean estimate
+    weighted by marker count, `rho_max` the largest bin estimate, and
+    `rho_max_n_markers` the markers that estimate is based on (the largest count
+    if several bins share the largest estimate). The first cohort has no
+    estimate: `0`, `0`, `null`, `null`, `null`. The per-bin lines are in
+    `metal_overlap.log`.
+  - `n_variants`: the rows of the sensitivity table. `n_variants_2plus`,
+    `lambda_gc` and `n_genome_wide_sig` use only the variants present in at least 2
+    cohorts, as for the main run, with the same 5e-8 threshold. `lambda_gc` is
+    `null` when there are none.
+  - `n_leads_compared` and `n_leads_missing`: the `top_loci.tsv` rows found in the
+    sensitivity table and not found in it.
+  - `metal_run`: `metal_elapsed_s` and `metal_peak_rss_mb`, as in `metal_runs`.
+    The RSS figure is the peak over every METAL child so far, so it is at least the
+    main pass's figure. For the same reason, with the pass on, `metal_runs.freq`
+    reports the largest of all three passes.
+- Skipped: `{"skipped": true, "reason": "..."}`. METAL was not run, so there are no
+  `metal_overlap.*` files and no `overlap_vs_main.tsv`. The reason names the first
+  cohort without a positive case and control count.
+- Error: `{"error": "..."}`, the error text capped at 4000 characters. The pass
+  failed, for example because METAL exited non-zero or dropped an input, or a
+  result file could not be read or compared. The run still succeeds with its main
+  outputs. `metal_overlap.tbl.gz`, `metal_overlap.tbl.info` and
+  `overlap_vs_main.tsv` are removed, while `metal_overlap.log` and
+  `metal_overlap.txt` are kept if METAL got far enough to write them.
+
+### Caveats
+
+- The weights are effective N from cohort-level counts. It is the usual choice for
+  case-control studies; total N would weight cohorts with unbalanced case and
+  control counts more heavily.
+- The overlap is estimated, not declared. For each cohort added, METAL compares its
+  Z-scores with those of the cohorts before it, using only variants with |Z| < 1 in
+  both (`ZCUTOFF`, left at METAL's default of 1), and sets negative estimates to 0.
+  It makes one estimate per bin of weight. The bins are 1000 wide (fixed in METAL),
+  on each variant's total once the cohort is added: the running total METAL holds
+  for the variant from the cohorts already processed, plus the added cohort's
+  weight. For the second cohort the running total is the first cohort's weight; from
+  the third cohort on it is the overlap-corrected N so far. A variant that none of
+  the earlier cohorts reported is not binned for that cohort, as there is nothing to
+  compare or correct. For example, a variant in cohorts weighted 6400 and then 4800 is in the bin
+  `11000<=WEIGHT<12000` when the second is added. Cohorts whose weights sum to
+  less than 1000 put every variant in one bin. The result depends on the cohort
+  order, which is by dataset name.
+- An estimate from a bin with few markers is unreliable, and METAL still applies it
+  to every variant in that bin. Read `rho_max` together with `rho_max_n_markers`,
+  and check the per-bin lines in `metal_overlap.log` before reading anything into a
+  lead whose significance changes.
+- The Z-scores come from each cohort's reported P-value and the sign of its Beta,
+  not from Beta/SE. They can differ from `main_zscore`.
+- The sensitivity table has no effect size, standard error, frequency or
+  heterogeneity columns. METAL's frequency average is wrong under `OVERLAP ON`, so
+  the script leaves it out. Those columns stay in `metal.tbl.gz`.
+- A Batch timeout or container kill during the pass still fails the job. Only the
+  pass's own failures (METAL, file or format errors) are recorded in the block; any
+  other exception, such as the SIGTERM that a Batch timeout sends, fails the run.
 
 ## Reading `metal.tbl.info`
 
