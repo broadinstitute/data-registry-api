@@ -1,4 +1,8 @@
+import csv
+import gzip
+import math
 import os
+import random
 import shutil
 
 import pytest
@@ -239,3 +243,89 @@ def test_metal_top_loci_orientation_underflow_and_allele_mismatch(tmp_path):
     assert (per["B"]["n_markers_processed"], per["B"]["n_allele_mismatch"]) == (4, 1)
     assert s["caveats"][-1].startswith("1 cohort rows were dropped by METAL because their allele strings")
     assert s["freq_source"] == "pass1" and s["metal_runs"]["freq"] is None
+
+
+def _overlap_cohorts(n=30000, seed=7):
+    """Three cohorts of n null markers, keyed by file_id. A and B share samples: their Z-scores correlate at 0.4.
+    C is independent and lacks every third null marker. Three planted signals are in all three cohorts; B reports
+    the other allele as its effect allele at the third."""
+    rng = random.Random(seed)
+    cases = {"fa": (2000, 8000), "fb": (1500, 6000), "fc": (500, 20000)}
+
+    def row(fid, snp_id, effect, other, z, beta, eaf):
+        chrom, pos = snp_id.split(":")[:2]
+        p = "%.6g" % math.erfc(abs(z) / math.sqrt(2))
+        return {"SNP_ID": snp_id, "Chromosome": chrom, "Position": pos, "Effect_allele": effect,
+                "Non-effect_allele": other, "Beta": beta, "SE": 0.1, "P-value": p,
+                "Effect_AF": eaf, "N_CAS": cases[fid][0], "N_CON": cases[fid][1]}
+
+    data = {fid: [] for fid in cases}
+    for i in range(n):
+        snp_id = f"1:{1000 + i}:A:G"
+        shared = rng.gauss(0, 1)
+        z = {"fa": math.sqrt(0.4) * shared + math.sqrt(0.6) * rng.gauss(0, 1),
+             "fb": math.sqrt(0.4) * shared + math.sqrt(0.6) * rng.gauss(0, 1),
+             "fc": rng.gauss(0, 1)}
+        for fid, zi in z.items():
+            if fid == "fc" and i % 3 == 0:
+                continue
+            data[fid].append(row(fid, snp_id, "G", "A", zi, zi * 0.1, 0.3))
+    for snp_id, zi in (("2:5000:A:G", 8), ("3:5000:A:G", -8), ("4:5000:A:G", 8)):
+        for fid in cases:
+            if fid == "fb" and snp_id == "4:5000:A:G":     # B reports the other allele as its effect allele
+                data[fid].append(row(fid, snp_id, "A", "G", zi, -0.8, 0.7))
+            else:
+                data[fid].append(row(fid, snp_id, "G", "A", zi, zi * 0.1, 0.3))
+    return data
+
+
+def test_overlap_sensitivity_pass_against_real_metal(tmp_path):
+    from sgc_metal.overlap import OVERLAP_TBL_COLUMNS
+    from sgc_metal.run_metal import OVERLAP_NAMES, meta_analyze
+
+    data = _overlap_cohorts()
+    cohorts = [_meta_cohort("A", "fa", 2000, 8000), _meta_cohort("B", "fb", 1500, 6000),
+               _meta_cohort("C", "fc", 500, 20000)]
+
+    def run(name, **kw):
+        return meta_analyze(cohorts, lambda co, p: write_munged(p, data[co["file_id"]]),
+                            str(tmp_path / name / "w"), str(tmp_path / name / "o"), phenotype="T", ancestry="X",
+                            sex="All", ignored=[], engine_version="METAL e2e", **kw)
+
+    off, on = run("off"), run("on", overlap_sensitivity=True)
+    off_dir, on_dir = tmp_path / "off" / "o", tmp_path / "on" / "o"
+
+    # switch off: nothing new. switch on: the main outputs are the same.
+    assert "overlap_sensitivity" not in off and not any((off_dir / n).exists() for n in OVERLAP_NAMES)
+    assert gzip.open(off_dir / "metal.tbl.gz").read() == gzip.open(on_dir / "metal.tbl.gz").read()
+    for name in ("top_loci.tsv", "metal.txt", "metal.tbl.info"):
+        assert (off_dir / name).read_bytes() == (on_dir / name).read_bytes(), name
+    drop = ("overlap_sensitivity", "metal_runs")
+    assert {k: v for k, v in on.items() if k not in drop} == {k: v for k, v in off.items() if k not in drop}
+
+    b = on["overlap_sensitivity"]
+    assert "error" not in b and "skipped" not in b, b
+    with gzip.open(on_dir / "metal_overlap.tbl.gz", "rt") as fh:
+        assert fh.readline().rstrip("\n").split("\t") == OVERLAP_TBL_COLUMNS
+        assert sum(1 for line in fh if line.strip()) == b["n_variants"] == 30003
+    assert "## ERROR" not in (on_dir / "metal_overlap.log").read_text()
+    assert "DEFAULTWEIGHT 1951.22\nPROCESS ../work/C_fc.tsv.gz" in (on_dir / "metal_overlap.txt").read_text()
+
+    a, bb, c = b["per_cohort"]
+    assert [x["weight"] for x in (a, bb, c)] == [6400.0, 4800.0, 1951.22]
+    assert a["n_bins"] == 0 and a["rho_max_n_markers"] is None
+    assert 0.3 < bb["rho_mean"] < 0.5, bb      # simulated 0.4
+    assert bb["n_bins"] == 1 and bb["rho_max_n_markers"] == bb["n_null_markers"] > 0, bb   # one bin: all its markers
+    assert c["rho_max"] < 0.1, c               # independent cohort
+    # the estimate is applied: A and B's shared samples inflate the main lambda, and the pass deflates it
+    assert b["lambda_gc"] < on["meta_lambda_gc"], (b["lambda_gc"], on["meta_lambda_gc"])   # seed 7: 0.980, 1.271
+
+    with open(on_dir / "overlap_vs_main.tsv") as fh:
+        leads = {(r["chromosome"], r["position"]): r for r in csv.DictReader(fh, delimiter="\t")}
+    assert set(leads) == {("2", "5000"), ("3", "5000"), ("4", "5000")} and b["n_leads_compared"] == 3
+    for r in leads.values():                    # both oriented to ALT, including the cohort-B allele swap
+        assert float(r["main_zscore"]) * float(r["overlap_zscore"]) > 0, r
+    assert float(leads[("3", "5000")]["overlap_zscore"]) < 0 < float(leads[("4", "5000")]["overlap_zscore"])
+    # the direction is oriented with the Z: each cohort's sign for ALT, cohort B's at 4:5000 included
+    assert {k: r["overlap_direction"] for k, r in leads.items()} == {
+        ("2", "5000"): "+++", ("3", "5000"): "---", ("4", "5000"): "+++"}

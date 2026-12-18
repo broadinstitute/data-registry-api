@@ -14,7 +14,9 @@ from click.testing import CliRunner
 
 from sgc_ma import indexed
 from sgc_metal import run_metal
+from sgc_metal.overlap import OVERLAP_TBL_COLUMNS
 from sgc_metal.pos_index import POS_COLUMNS
+from sgc_metal.script import WEIGHT_RULE, render_overlap_script
 from sgc_metal.summarize import CAVEAT_FREQ_NONE, CAVEAT_FREQ_PASS1, CAVEAT_FREQ_PASS2
 from sgc_metal.tbl import TBL_COLUMNS
 from tests.sgc_metal.fixtures import write_munged
@@ -88,8 +90,8 @@ def test_meta_analyze_happy(tmp_path, monkeypatch):
     assert s["per_cohort"][0]["n_variants_used"] == 8
     assert s["engine"] == "METAL test" and s["total_cases"] == 3
     assert s["n_meta_variants"] == 3 and s["n_meta_variants_2plus"] == 2 and s["n_genome_wide_sig"] == 1
-    for n in run_metal.UPLOAD_NAMES:  # single pass: everything but the frequency-pass artifacts
-        assert (tmp_path / "o" / n).exists() == (n not in FREQ_NAMES), n
+    for n in run_metal.UPLOAD_NAMES:  # single pass, switch off: everything but the frequency/overlap artifacts
+        assert (tmp_path / "o" / n).exists() == (n not in FREQ_NAMES | OVERLAP_NAMES), n
     assert s["freq_source"] == "pass1" and s["n_cohorts_with_eaf"] == 2
     assert not any("second METAL pass" in c or "no cohort reports EAF" in c for c in s["caveats"])
     assert CAVEAT_FREQ_PASS1 in s["caveats"] and any("MAF>=0.005 and INFO>=0.3" in c for c in s["caveats"])
@@ -327,8 +329,8 @@ def test_meta_analyze_mixed_eaf_runs_frequency_pass_and_joins(tmp_path, monkeypa
     for marker, r in rows.items():  # everything but the four frequency columns comes from pass 1
         assert r[:3] + r[7:] == by_marker[marker][:3] + by_marker[marker][7:], marker
 
-    for n in run_metal.UPLOAD_NAMES:
-        assert (tmp_path / "o" / n).exists(), n
+    for n in run_metal.UPLOAD_NAMES:  # switch off: no sensitivity-pass artifacts
+        assert (tmp_path / "o" / n).exists() == (n not in OVERLAP_NAMES), n
     assert (tmp_path / "o" / "metal_freq.txt").read_text() == script2
     assert (tmp_path / "o" / "metal_freq.tbl.info").read_text() == "freq info"
     assert (tmp_path / "o" / "metal.tbl.info").read_text() == "info"
@@ -537,7 +539,7 @@ def test_main_updates_status_and_uploads(monkeypatch, tmp_path):
         "summary_tsv_s3_key": f"{prefix}/summary.tsv", "top_loci_s3_key": f"{prefix}/top_loci.tsv"}
 
     calls = s3.upload_file.call_args_list
-    assert len(calls) == len(run_metal.UPLOAD_NAMES) == 15
+    assert len(calls) == len(run_metal.UPLOAD_NAMES) == 20
     ct = {c.args[2]: c.kwargs["ExtraArgs"]["ContentType"] for c in calls}
     assert set(ct) == {f"{prefix}/{n}" for n in run_metal.UPLOAD_NAMES}
     assert all(c.args[1] == "bkt" for c in calls)
@@ -550,6 +552,10 @@ def test_main_updates_status_and_uploads(monkeypatch, tmp_path):
     assert ct[f"{prefix}/metal_freq.tbl.gz"] == "application/gzip"
     assert ct[f"{prefix}/metal_freq.tbl.info"] == "text/plain"
     assert ct[f"{prefix}/metal_freq.log"] == "text/plain" and ct[f"{prefix}/metal_freq.txt"] == "text/plain"
+    assert ct[f"{prefix}/metal_overlap.tbl.gz"] == "application/gzip"
+    assert ct[f"{prefix}/metal_overlap.tbl.info"] == "text/plain"
+    assert ct[f"{prefix}/metal_overlap.log"] == "text/plain" and ct[f"{prefix}/metal_overlap.txt"] == "text/plain"
+    assert ct[f"{prefix}/overlap_vs_main.tsv"] == "text/tab-separated-values"
     assert ct[f"{prefix}/manhattan.png"] == "image/png" and ct[f"{prefix}/qq.png"] == "image/png"
     assert ct[f"{prefix}/summary.json"] == "application/json"
     assert ct[f"{prefix}/summary.tsv"] == "text/tab-separated-values"
@@ -813,3 +819,186 @@ def test_main_sigterm_marks_failed_and_restores_handler(monkeypatch, tmp_path):
                               "error_message": "terminated by SIGTERM (Batch timeout or Spot reclaim)"}
     assert [c.args[2].rsplit("/", 1)[1] for c in s3.upload_file.call_args_list] == ["metal.log"]
     assert signal.getsignal(signal.SIGTERM) is before
+
+
+# ---- sample-overlap sensitivity pass (SCHEME SAMPLESIZE + OVERLAP ON) -----------------------
+
+OVERLAP_NAMES = set(run_metal.OVERLAP_NAMES)
+OVERLAP_RESULT_NAMES = {"metal_overlap.tbl.gz", "metal_overlap.tbl.info", "overlap_vs_main.tsv"}
+OVERLAP_ROWS = [["1:100:A:G", "a", "g", "13000.00", "-9.500", "10000.00", "2.1e-21", "++", "10", "20"],
+                ["2:100:A:G", "a", "g", "13000.00", "1.100", "10000.00", "0.27", "+-", "10", "20"],
+                ["3:100:A:G", "a", "g", "6400.00", "0.600", "6400.00", "0.55", "+?", "5", "10"]]
+OVERLAP_LOG = ("## Processing file '../work/A_f1.tsv.gz'\n## Processed 3 markers ...\n"
+               "## Processing file '../work/B_f2.tsv.gz'\n"
+               "## Samples overlap for 2 marker(s) with 11000<=WEIGHT<12000: 0.2500000000\n"
+               "## Processed 3 markers ...\n## Executing meta-analysis ...\n")
+
+
+def _fake_metal_overlap(calls, *, overlap_rows=OVERLAP_ROWS, overlap_log=OVERLAP_LOG, overlap_error=None, main=None):
+    """A stand-in for run_metal_script that plays the sensitivity pass (OUTFILE prefix ending in overlap_): it
+    writes metal.txt and metal.log, then raises overlap_error or writes the table. Every other script goes to
+    main (default: _fake_run, so the main pass writes ROWS). Records (script, work) in calls."""
+    main = main or _fake_run([])
+
+    def fake_run(script, work):
+        calls.append((script, work))
+        prefix = re.search(r"^OUTFILE (\S+) \.tbl$", script, re.M).group(1)
+        if not prefix.endswith("overlap_"):
+            return main(script, work)
+        os.makedirs(work, exist_ok=True)
+        Path(work, "metal.txt").write_text(script)
+        Path(work, "metal.log").write_text(overlap_log)
+        if overlap_error is not None:
+            raise overlap_error
+        Path(work, prefix + "1.tbl").write_text(
+            "\t".join(OVERLAP_TBL_COLUMNS) + "\n" + "".join("\t".join(r) + "\n" for r in overlap_rows))
+        Path(work, prefix + "1.tbl.info").write_text("overlap info")
+        return str(Path(work, "metal.log"))
+    return fake_run
+
+
+def _counted():
+    return [_cohort("A", "f1", cases=2000, controls=8000), _cohort("B", "f2", cases=1500, controls=6000)]
+
+
+def _fetch(co, p):
+    _write_munged(p, 3)
+
+
+def test_meta_analyze_overlap_off_leaves_no_trace(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(run_metal, "run_metal_script", _fake_metal_overlap(calls))
+    (tmp_path / "o").mkdir()
+    (tmp_path / "o" / "metal_overlap.tbl.gz").write_bytes(b"left by an earlier run")
+    s = _analyze(tmp_path, _counted(), _fetch)
+    assert len(calls) == 1 and "overlap_sensitivity" not in s
+    assert not any((tmp_path / "o" / n).exists() for n in OVERLAP_NAMES)
+
+
+def test_meta_analyze_overlap_on(tmp_path, monkeypatch):
+    calls, staged = [], []
+    fake = _fake_metal_overlap(calls)
+
+    def recording(script, work):
+        if work.endswith("overlap"):
+            staged.extend(sorted(os.listdir(os.path.join(os.path.dirname(work), "work"))))
+        return fake(script, work)
+    monkeypatch.setattr(run_metal, "run_metal_script", recording)
+    s = _analyze(tmp_path, _counted(), _fetch, overlap_sensitivity=True)
+    assert staged == ["A_f1.tsv.gz", "B_f2.tsv.gz"]                       # every input still on disk
+    script = calls[1][0]
+    assert script == render_overlap_script(["../work/A_f1.tsv.gz", "../work/B_f2.tsv.gz"], [6400.0, 4800.0],
+                                           "PSOR_Combined_All_overlap_")
+    assert all((tmp_path / "o" / n).exists() for n in OVERLAP_NAMES)
+    assert gzip.open(tmp_path / "o/metal_overlap.tbl.gz", "rt").readline().rstrip("\n").split("\t") == OVERLAP_TBL_COLUMNS
+    assert (tmp_path / "o/metal_overlap.txt").read_text() == script
+    assert (tmp_path / "o/metal_overlap.log").read_text() == OVERLAP_LOG
+    assert len((tmp_path / "o/overlap_vs_main.tsv").read_text().splitlines()) == 2      # header + the one lead
+    b = s["overlap_sensitivity"]
+    assert (b["scheme"], b["overlap"], b["zcutoff"], b["weight"]) == ("SAMPLESIZE", "ON", 1.0, WEIGHT_RULE)
+    assert b["per_cohort"] == [
+        {"dataset": "A", "file_id": "f1", "weight": 6400.0, "n_bins": 0, "n_null_markers": 0,
+         "rho_mean": None, "rho_max": None, "rho_max_n_markers": None},
+        {"dataset": "B", "file_id": "f2", "weight": 4800.0, "n_bins": 1, "n_null_markers": 2,
+         "rho_mean": 0.25, "rho_max": 0.25, "rho_max_n_markers": 2}]
+    assert (b["n_variants"], b["n_variants_2plus"], b["n_genome_wide_sig"]) == (3, 2, 1)
+    assert (b["n_leads_compared"], b["n_leads_missing"]) == (1, 0)
+    assert set(b["metal_run"]) == {"metal_elapsed_s", "metal_peak_rss_mb"}
+    assert set(s["metal_runs"]) == {"main", "freq"} and s["n_genome_wide_sig"] == 1     # main summary untouched
+    assert json.loads((tmp_path / "o/summary.json").read_text()) == s
+    assert not list((tmp_path / "w" / "work").iterdir())
+
+
+def test_meta_analyze_overlap_skipped_without_counts(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(run_metal, "run_metal_script", _fake_metal_overlap(calls))
+    cohorts = [_cohort("A", "f1", cases=2000, controls=8000), _cohort("B", "f2", cases=None, controls=6000)]
+    s = _analyze(tmp_path, cohorts, _fetch, overlap_sensitivity=True)
+    assert len(calls) == 1 and s["n_cohorts_used"] == 2
+    assert s["overlap_sensitivity"] == {"skipped": True, "reason": "cohort B has no positive case and control count"}
+    assert not any((tmp_path / "o" / n).exists() for n in OVERLAP_NAMES)
+
+
+@pytest.mark.parametrize("kw,text", [
+    (dict(overlap_error=run_metal.MetalError("metal exited 1; log tail:\nboom")), "metal exited 1"),
+    (dict(overlap_log="## ERROR: No 'P-value' column found\n"), "metal dropped input(s)"),
+    (dict(overlap_rows=[r[:7] + ["+"] + r[8:] for r in OVERLAP_ROWS]), "Direction width 1 != 2 inputs"),
+    (dict(overlap_rows=[r[:6] + ["NA"] + r[7:] for r in OVERLAP_ROWS]), "P-value"),
+    (dict(overlap_log="## Processing file '../work/A_f1.tsv.gz'\n## Executing meta-analysis ...\n"),
+     "no entry for input ../work/B_f2.tsv.gz"),
+])
+def test_meta_analyze_overlap_failure_keeps_the_main_run(tmp_path, monkeypatch, kw, text):
+    monkeypatch.setattr(run_metal, "run_metal_script", _fake_metal_overlap([], **kw))
+    s = _analyze(tmp_path, _counted(), _fetch, overlap_sensitivity=True)
+    assert set(s["overlap_sensitivity"]) == {"error"} and text in s["overlap_sensitivity"]["error"]
+    assert (tmp_path / "o" / "metal.tbl.gz").exists() and s["n_genome_wide_sig"] == 1
+    assert (tmp_path / "o" / "metal_overlap.txt").exists() and (tmp_path / "o" / "metal_overlap.log").exists()
+    assert not any((tmp_path / "o" / n).exists() for n in OVERLAP_RESULT_NAMES)
+
+
+@pytest.mark.parametrize("kw,warned", [
+    ({}, False),
+    (dict(overlap_rows=[r[:7] + ["+"] + r[8:] for r in OVERLAP_ROWS]), True),    # fails before top_loci.tsv exists
+    (dict(overlap_rows=[r[:6] + ["NA"] + r[7:] for r in OVERLAP_ROWS]), True),   # fails comparing with it
+])
+def test_meta_analyze_overlap_deletes_its_raw_table_and_warns_on_failure(tmp_path, monkeypatch, caplog, kw, warned):
+    monkeypatch.setattr(run_metal, "run_metal_script", _fake_metal_overlap([], **kw))
+    monkeypatch.setattr(run_metal.logger, "disabled", False)    # migrations/env.py's fileConfig() disables existing loggers
+    with caplog.at_level(logging.WARNING, logger=run_metal.logger.name):
+        s = _analyze(tmp_path, _counted(), _fetch, overlap_sensitivity=True)
+    assert not (tmp_path / "w" / "overlap" / "PSOR_Combined_All_overlap_1.tbl").exists()
+    logged = [(r.levelname, r.getMessage()) for r in caplog.records if r.name == run_metal.logger.name]
+    expected = s["overlap_sensitivity"].get("error")
+    assert logged == ([("WARNING", f"sample-overlap sensitivity pass failed: {expected}")] if warned else [])
+
+
+def test_meta_analyze_overlap_does_not_swallow_sigterm(tmp_path, monkeypatch):
+    boom = RuntimeError("terminated by SIGTERM (Batch timeout or Spot reclaim)")
+    monkeypatch.setattr(run_metal, "run_metal_script", _fake_metal_overlap([], overlap_error=boom))
+    with pytest.raises(RuntimeError, match="SIGTERM"):
+        _analyze(tmp_path, _counted(), _fetch, overlap_sensitivity=True)
+
+
+def test_meta_analyze_overlap_runs_before_the_frequency_pass_deletes_inputs(tmp_path, monkeypatch):
+    # Mixed EAF: the frequency branch removes the non-EAF cohort's input before its own METAL run.
+    calls, staged = [], []
+    main = _fake_metal([], [_row("1:100:A:G", "a", "g", "0.3", "0", "0.3", "0.3", direction="++")],
+                       [_row("1:100:A:G", "a", "g", "0.3", "0", "0.3", "0.3", direction="+")])
+    fake = _fake_metal_overlap(calls, main=main)
+
+    def recording(script, work):
+        if work.endswith("overlap"):
+            staged.extend(sorted(os.listdir(os.path.join(os.path.dirname(work), "work"))))
+        return fake(script, work)
+    monkeypatch.setattr(run_metal, "run_metal_script", recording)
+    cohorts = [_cohort("A", "f1", cases=2000, controls=8000),
+               _cohort("B", "f2", cases=1500, controls=6000, munge_has_eaf=False)]
+    s = _analyze(tmp_path, cohorts, _fetch, overlap_sensitivity=True)
+    assert staged == ["A_f1.tsv.gz", "B_f2.tsv.gz"] and len(calls) == 3
+    assert s["freq_source"] == "pass2_eaf_cohorts" and "error" not in s["overlap_sensitivity"]
+
+
+@pytest.mark.parametrize("value,expected", [("1", True), ("true", True), (" YES ", True), ("0", False),
+                                            ("", False), ("no", False), (None, False)])
+def test_overlap_enabled(monkeypatch, value, expected):
+    monkeypatch.delenv("SGC_METAL_OVERLAP_SENSITIVITY", raising=False)
+    if value is not None:
+        monkeypatch.setenv("SGC_METAL_OVERLAP_SENSITIVITY", value)
+    assert run_metal.overlap_enabled() is expected
+
+
+@pytest.mark.parametrize("value,expected", [("1", True), (None, False)])
+def test_main_passes_the_overlap_switch(monkeypatch, tmp_path, value, expected):
+    _setup_main(monkeypatch)
+    monkeypatch.delenv("SGC_METAL_OVERLAP_SENSITIVITY", raising=False)
+    if value is not None:
+        monkeypatch.setenv("SGC_METAL_OVERLAP_SENSITIVITY", value)
+    seen = {}
+
+    def fake_meta(cohorts, fetch_fn, work_dir, out_dir, **kw):
+        seen.update(kw)
+        return {"meta_lambda_gc": 1.0, "n_meta_variants": 1, "n_genome_wide_sig": 0, "n_cohorts": 2,
+                "n_cohorts_used": 2, "total_cases": 1, "total_controls": 1, "per_cohort": []}
+    monkeypatch.setattr(run_metal, "meta_analyze", fake_meta)
+    assert _invoke(tmp_path).exit_code == 0
+    assert seen["overlap_sensitivity"] is expected
